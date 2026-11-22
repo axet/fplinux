@@ -58,6 +58,11 @@ def _require_tool(name: str) -> str:
     return path
 
 
+def _owned_by_current_user(metadata: os.stat_result) -> bool:
+    """Root may adopt a session tree prepared by the normal user."""
+    return metadata.st_uid == os.getuid() or os.getuid() == 0
+
+
 def _private_directory(path: Path) -> Path:
     """Create or validate one user-owned mode-0700 runtime directory."""
     with contextlib.suppress(FileExistsError):
@@ -68,7 +73,7 @@ def _private_directory(path: Path) -> Path:
         fail(f"cannot inspect runtime directory {path}: {error}")
     if not stat.S_ISDIR(metadata.st_mode) or stat.S_ISLNK(metadata.st_mode):
         fail(f"runtime path is not a real directory: {path}")
-    if metadata.st_uid != os.getuid():
+    if not _owned_by_current_user(metadata):
         fail(f"runtime directory is not owned by the current user: {path}")
     if stat.S_IMODE(metadata.st_mode) != 0o700:
         try:
@@ -457,7 +462,7 @@ def _remove_owned_session(directory: Path, target: str, usb_serial: str, *, root
     if (
         not stat.S_ISDIR(metadata.st_mode)
         or stat.S_ISLNK(metadata.st_mode)
-        or metadata.st_uid != os.getuid()
+        or not _owned_by_current_user(metadata)
     ):
         fail(f"refusing to remove an invalid session directory: {directory}")
     owner_path = directory / "owner.json"
@@ -1193,7 +1198,7 @@ def _validate_session(
     if (
         not stat.S_ISDIR(metadata.st_mode)
         or stat.S_ISLNK(metadata.st_mode)
-        or metadata.st_uid != os.getuid()
+        or not _owned_by_current_user(metadata)
         or owner
         != {
             "kind": SESSION_OWNER_KIND,
@@ -1214,7 +1219,7 @@ def _validate_session(
             fail(f"current SSH session file is unavailable: {error}")
         if not stat.S_ISREG(metadata.st_mode) or stat.S_ISLNK(metadata.st_mode):
             fail(f"current SSH session file is invalid: {path}")
-        if metadata.st_uid != os.getuid() or stat.S_IMODE(metadata.st_mode) != 0o600:
+        if not _owned_by_current_user(metadata) or stat.S_IMODE(metadata.st_mode) != 0o600:
             fail(f"current SSH session file is not private: {path}")
     return value
 
