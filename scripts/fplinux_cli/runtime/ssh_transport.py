@@ -562,26 +562,37 @@ def prepare_session(
         network = _choose_network(sessions)
         host_mac, device_mac = _mac_pair()
         keygen = _require_tool("ssh-keygen")
-        result = subprocess.run(
-            [
-                keygen,
-                "-q",
-                "-t",
-                "ed25519",
-                "-N",
-                "",
-                "-C",
-                f"fplinux-session:{usb_serial}",
-                "-f",
-                str(private_key),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if result.returncode:
-            detail = result.stderr.strip().splitlines()
-            fail("ssh-keygen failed" + (f": {detail[-1]}" if detail else ""))
+        identity = os.environ.get("FPLINUX_SSH_IDENTITY", "")
+        if identity:
+            identity_key = Path(identity)
+            identity_pub = Path(f"{identity}.pub")
+            if identity_key.is_symlink() or not identity_key.is_file():
+                fail("FPLINUX_SSH_IDENTITY must name an existing private key file")
+            if identity_pub.is_symlink() or not identity_pub.is_file():
+                fail("FPLINUX_SSH_IDENTITY needs a matching .pub file")
+            shutil.copyfile(identity_key, private_key)
+            shutil.copyfile(identity_pub, public_key)
+        else:
+            result = subprocess.run(
+                [
+                    keygen,
+                    "-q",
+                    "-t",
+                    "ed25519",
+                    "-N",
+                    "",
+                    "-C",
+                    f"fplinux-session:{usb_serial}",
+                    "-f",
+                    str(private_key),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if result.returncode:
+                detail = result.stderr.strip().splitlines()
+                fail("ssh-keygen failed" + (f": {detail[-1]}" if detail else ""))
         private_key.chmod(0o600)
         public_key.chmod(0o600)
         key_body = _public_key_body(public_key)
