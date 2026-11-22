@@ -138,6 +138,12 @@ struct launcher {
 	lv_obj_t *status_clock;
 	lv_obj_t *lock_glyph;
 	struct battery_icon battery_icon;
+	struct fplinux_launcher_signal signal_layout;
+	lv_obj_t *signal_bars[FPLINUX_LAUNCHER_SIGNAL_BARS];
+	lv_obj_t *status_operator;
+	/* The manager's signal (-1 unknown, 0..5 bars) and operator name. */
+	int signal;
+	char operator_name[FPLINUX_UI_SESSION_NAME_BYTES];
 	lv_obj_t *body;
 	lv_obj_t *softkeys;
 	lv_obj_t *clock;
@@ -825,6 +831,48 @@ static void update_battery_icon(struct launcher *launcher)
 	icon->charging = charging;
 }
 
+/* The five bars left of the battery; none are filled when the value is -1. */
+static void create_signal_icon(struct launcher *launcher, lv_obj_t *bar)
+{
+	const struct fplinux_launcher_signal *layout = &launcher->signal_layout;
+	lv_color_t ink = launcher->theme->bar_text;
+
+	for (int i = 0; i < FPLINUX_LAUNCHER_SIGNAL_BARS; ++i) {
+		launcher->signal_bars[i] = fill(bar, layout->bars[i], 0, ink);
+		lv_obj_set_hidden(launcher->signal_bars[i], true);
+	}
+}
+
+static void update_signal_icon(struct launcher *launcher)
+{
+	int shown = launcher->signal < 0 ? 0 : launcher->signal;
+
+	for (int i = 0; i < FPLINUX_LAUNCHER_SIGNAL_BARS; ++i)
+		lv_obj_set_hidden(launcher->signal_bars[i], i >= shown);
+}
+
+/*
+ * The manager reports the modem state in every ACTIVE. -1 and an empty name
+ * mean unknown; they clear the bars and the label instead of inventing a
+ * value.
+ */
+static void receive_modem(struct launcher *launcher,
+			  const struct fplinux_ui_session_message *message)
+{
+	launcher->signal = message->modem.signal;
+	snprintf(launcher->operator_name, sizeof(launcher->operator_name), "%s",
+		 message->modem.operator_name);
+	update_signal_icon(launcher);
+	if (launcher->status_operator) {
+		set_label(launcher->status_operator, launcher->operator_name);
+		lv_obj_set_hidden(
+			launcher->status_operator,
+			!launcher->operator_name[0] ||
+				(launcher->status_clock &&
+				 lv_label_get_text(launcher->status_clock)[0]));
+	}
+}
+
 /*
  * The long date on one line when it fits the text width, else split after
  * the weekday when both lines fit, else the short date.
@@ -993,6 +1041,10 @@ static void set_status_clock(struct launcher *launcher, const char *text)
 		     fplinux_launcher_centre(launcher->frame.width, width));
 	lv_obj_set_width(launcher->status_clock, width);
 	lv_obj_set_hidden(launcher->status_clock, !width);
+	/* The centred clock owns the bar while it shows. */
+	if (launcher->status_operator)
+		lv_obj_set_hidden(launcher->status_operator,
+				  width || !launcher->operator_name[0]);
 }
 
 /* Tasks and Quick settings cover Home's large clock: the status clock shows. */
@@ -2030,6 +2082,7 @@ static void receive_active(struct launcher *launcher,
 	copy_message_text(launcher->active_right, message->right);
 	receive_reason(launcher, message->reason);
 	receive_battery(launcher, message);
+	receive_modem(launcher, message);
 	if (!fplinux_launcher_clock_update(&launcher->ringing,
 					   message->clock_data))
 		fprintf(stderr, "fplinux-launcher: invalid clock ring\n");
@@ -2284,6 +2337,14 @@ static void create_view(struct launcher *launcher)
 				       theme->font, theme->bar_text, "");
 	lv_label_set_long_mode(launcher->status_clock, LV_LABEL_LONG_MODE_CLIP);
 	create_battery_icon(launcher, status_bar);
+	create_signal_icon(launcher, status_bar);
+	launcher->status_operator =
+		label(status_bar, launcher->signal_layout.label, theme->font,
+		      theme->bar_text, launcher->operator_name);
+	lv_label_set_long_mode(launcher->status_operator,
+			       LV_LABEL_LONG_MODE_CLIP);
+	lv_obj_set_hidden(launcher->status_operator, !launcher->operator_name[0]);
+	update_signal_icon(launcher);
 	fill(screen,
 	     (struct fplinux_launcher_rect){
 		     .y = frame->status_height - spec->divider_width,
@@ -2314,12 +2375,17 @@ static void resize_view(struct launcher *launcher)
 	lv_obj_clean(fplinux_ui_canvas_object(launcher->canvas));
 	launcher->body = NULL;
 	launcher->lock_glyph = NULL;
+	launcher->status_operator = NULL;
+	memset(launcher->signal_bars, 0, sizeof(launcher->signal_bars));
 	memset(&launcher->battery_icon, 0, sizeof(launcher->battery_icon));
 	fplinux_launcher_frame(launcher->spec, fplinux_ui_width(launcher->ui),
 			       fplinux_ui_height(launcher->ui),
 			       &launcher->frame);
 	fplinux_launcher_battery_layout(launcher->spec, launcher->frame.width,
 					&launcher->battery_layout);
+	fplinux_launcher_signal_layout(launcher->spec, launcher->frame.width,
+				       &launcher->battery_layout,
+				       &launcher->signal_layout);
 	create_view(launcher);
 }
 
@@ -2365,6 +2431,10 @@ int main(int argc, char **argv)
 			       fplinux_ui_height(launcher.ui), &launcher.frame);
 	fplinux_launcher_battery_layout(launcher.spec, launcher.frame.width,
 					&launcher.battery_layout);
+	fplinux_launcher_signal_layout(launcher.spec, launcher.frame.width,
+				       &launcher.battery_layout,
+				       &launcher.signal_layout);
+	launcher.signal = -1;
 	launcher.icon_size_count = fplinux_launcher_icon_sizes(
 		launcher.icon_sizes, FPLINUX_LAUNCHER_ICON_SIZE_COUNT);
 	if (launcher.icon_size_count > FPLINUX_LAUNCHER_ICON_SIZE_COUNT)
