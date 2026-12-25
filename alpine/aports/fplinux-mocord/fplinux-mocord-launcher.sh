@@ -117,9 +117,18 @@ manifest_verify() {
 	done < "$_manifest"
 	[ "$_seen" = 511 ]
 }
-if (grep -q ' /mnt/card ' /proc/mounts ||
-	mount -t vfat -o rw /dev/mmcblk0p1 /mnt/card 2>/dev/null) &&
-	mkdir -p "$logs"; then
+# Expose the data card to the application user with the same vfat ownership
+# and permissions as session-storage.c.  Without a card the mount is skipped
+# and the modem falls back to the firmware image in /lib/firmware.
+mount_card() {
+	grep -q ' /mnt/card ' /proc/mounts 2>/dev/null && return 0
+	[ -b /dev/mmcblk0p1 ] || return 1
+	app_uid=$(id -u fplinux 2>/dev/null || echo 100)
+	app_gid=$(id -g fplinux 2>/dev/null || echo 102)
+	mount -t vfat -o "rw,uid=$app_uid,gid=$app_gid,dmask=0022,fmask=0133,utf8=1" \
+		/dev/mmcblk0p1 /mnt/card 2>/dev/null
+}
+if mount_card && mkdir -p "$logs"; then
 	if [ -n "$src" ]; then
 		# Run-70: the staged code.bin on the SD card had one 1024-byte
 		# range of 0xff while the source was intact, and mocord then hit
@@ -167,7 +176,7 @@ if [ "$staged" = 1 ]; then
 	dsp=$data/ums9117
 	sync || :
 else
-	echo "fplinux-mocord: SD staging failed, using $dir" >&2
+	echo "fplinux-mocord: no SD card or staging failed, using $dir" >&2
 fi
 
 # Persistent SD diagnostics: keep the last boot in previous.log and write
