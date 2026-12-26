@@ -35,6 +35,12 @@ package() {
 	mkdir -p "$pkgdir/usr/share"
 	cp -R "$builddir/output/usr/share/fplinux" "$builddir/output/usr/share/icons" \
 		"$pkgdir/usr/share/"
+	# The generated PNGs are written under the build umask; the launcher
+	# rejects metadata writable by group or others, so freeze their modes.
+	find "$pkgdir/usr/share/icons" "$pkgdir/usr/share/fplinux" -type d \
+		-exec chmod 0755 {} +
+	find "$pkgdir/usr/share/icons" "$pkgdir/usr/share/fplinux" -type f \
+		-exec chmod 0644 {} +
 	install -Dm644 "$srcdir/package/LICENSE" \
 		"$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 	install -Dm644 "$srcdir/GPL-2.0-only.txt" \

@@ -63,12 +63,13 @@ int main(void)
 	static const unsigned char clock_unavailable[] = { 0x84, 0x18, 56,
 							   1,	 5,    2 };
 	static const unsigned char active[] = {
-		0x82, 9,    0x98, 24,	1,    2,    1,	  1,	1,    1,
+		0x82, 9,    0x98, 25,	1,    2,    1,	  1,	1,    1,
 		0xf5, 0xf4, 0xf5, 0x60, 0x63, 'a',  'p',  'p',	0x60, 0x60,
 		0x60, 0x60, 0x60, 0x60, 0x60, 0x60, 0x60, 0x85, 0x20, 0xf4,
 		0xf5, 0xf4, 0xf5, 0x87, 0xf4, 0,    0,	  0x60, 0,    0,
 		0x1b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x88,
-		0,    0,    0,	  0,	0xf4, 0xf4, 0x40, 0x40, 0xf6
+		0,    0,    0,	  0,	0xf4, 0xf4, 0x40, 0x40, 0xf6, 0x82,
+		0x20, 0x60
 	};
 	struct fplinux_ui_session_message out = { 0 }, in;
 	unsigned char buffer[256];
@@ -150,7 +151,8 @@ int main(void)
 	       in.locked && in.tasks_view && !in.enabled &&
 	       in.status_bar.wifi && in.status_bar.background_playing &&
 	       !strcmp(in.active_id, "app") &&
-	       in.clock_presentation.missed_total == UINT64_MAX);
+	       in.clock_presentation.missed_total == UINT64_MAX &&
+	       in.modem.signal == -1 && !in.modem.operator_name[0]);
 	assert(fplinux_ui_session_send(pair[0], &in));
 	length = recv(pair[1], buffer, sizeof(buffer), 0);
 	assert(length == sizeof(active) &&

@@ -67,6 +67,7 @@ fplinux_ui_session_send_scene(int fd, const struct fplinux_launcher_scene *s)
 	m.clock_presentation = s->clock_presentation;
 	m.bluetooth_prompt = s->bluetooth_prompt;
 	m.clock_ring = s->ring;
+	m.modem = s->modem;
 	return fplinux_ui_session_send(fd, &m);
 }
 
@@ -104,6 +105,7 @@ fplinux_ui_session_receive_for_ui(int fd, struct fplinux_ui_session_message *m,
 	s->clock_presentation = m->clock_presentation;
 	s->bluetooth_prompt = m->bluetooth_prompt;
 	s->ring = m->clock_ring;
+	s->modem = m->modem;
 	return 1;
 }
 
@@ -217,16 +219,17 @@ static void check_scene_wire(int sender, int receiver)
 
 	/* [ACTIVE, [serial, token, display, theme, view, catalogue,
 	 *           locked, launching, tasks, eleven strings,
-	 *           status, clocks, Bluetooth prompt, ring]]
+	 *           status, clocks, Bluetooth prompt, ring, modem]]
 	 */
 	static const uint8_t bytes[] = {
-		0x82, 0x09, 0x98, 0x18, 0,    0,    0,	  0,	1,
+		0x82, 0x09, 0x98, 0x19, 0,    0,    0,	  0,	1,
 		1,    0xf4, 0xf4, 0xf4, 0x60, 0x60, 0x60, 0x60, 0x60,
 		0x60, 0x60, 0x60, 0x60, 0x60, 0x60, 0x85, 0x20, 0xf4,
 		0xf4, 0xf4, 0xf4, 0x87, 0xf4, 0,    0,	  0x60, 0,
 		0,    0,    0x88, 0,	0,    0,    0,	  0xf4, 0xf4,
 		0x40, 0x40, 0x83, 0x8a, 0,    0,    0,	  0,	0x60,
-		0,    0,    0,	  0xf4, 0,    5,    0,
+		0,    0,    0,	  0xf4, 0,    5,    0,	  0x82, 0x20,
+		0x60,
 	};
 	static const struct {
 		size_t offset;
@@ -246,6 +249,9 @@ static void check_scene_wire(int sender, int receiver)
 		{ 39, 0x01 }, /* active Bluetooth offer without an id */
 		{ 45, 0x60 }, /* Bluetooth peer must be bytes */
 		{ 59, 0x00 }, /* snooze duration cannot be zero */
+		{ 61, 0x81 }, /* modem arity */
+		{ 62, 0x06 }, /* signal above five bars */
+		{ 63, 0x01 }, /* operator must be text */
 	};
 	struct fplinux_ui_session_message message;
 	struct fplinux_launcher_scene scene;
@@ -254,6 +260,7 @@ static void check_scene_wire(int sender, int receiver)
 		.launcher_catalogue = FPLINUX_UI_LAUNCHER_CATALOGUE_GRID,
 		.status_bar.battery = -1,
 		.ring.snooze_minutes = 5,
+		.modem = { .signal = -1 },
 	};
 	uint8_t packet[sizeof(bytes) + 1];
 
@@ -298,11 +305,14 @@ static void check_scene_wire(int sender, int receiver)
 	      "scene sender and receiver preserve Tasks visibility");
 	memcpy(packet, bytes, RING_OFFSET);
 	packet[RING_OFFSET] = 0xf6;
-	check(send(sender, packet, RING_OFFSET + 1, 0) == RING_OFFSET + 1 &&
+	memcpy(packet + RING_OFFSET + 1, bytes + sizeof(bytes) - 3, 3);
+	check(send(sender, packet, RING_OFFSET + 4, 0) == RING_OFFSET + 4 &&
 		      fplinux_ui_session_receive_for_ui(receiver, &message,
 							&scene) == 1 &&
 		      !scene.ring.snooze_minutes &&
-		      scene.ring.event.kind == CLOCK_EVENT_NONE,
+		      scene.ring.event.kind == CLOCK_EVENT_NONE &&
+		      scene.modem.signal == -1 &&
+		      !scene.modem.operator_name[0],
 	      "an unavailable Clock supplies an empty ring");
 	for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
 		memcpy(packet, bytes, sizeof(bytes));
@@ -2312,6 +2322,28 @@ static void check_current_session_messages(int sender, int receiver)
 				    invalid[i].length, &received) == -1 &&
 			      errno == EPROTO,
 		      "standby and file-job reject wrong shape and type");
+
+	/* [MODEM, signal, operator]: the highest current session tag. */
+	static const uint8_t modem_unknown[] = { 0x83, 0x18, 57, 0x20, 0x60 };
+	static const uint8_t modem_home[] = { 0x83, 0x18, 57, 0x02, 0x65,
+					      '2',  '5',  '0',  '0',  '2' };
+
+	check(receive_bytes(sender, receiver, modem_unknown,
+			    sizeof(modem_unknown), &received) == 1 &&
+		      received.type == FPLINUX_UI_SESSION_MODEM &&
+		      received.modem.signal == -1 &&
+		      !received.modem.operator_name[0],
+	      "MODEM accepts the highest session tag with unknown values");
+	check(receive_bytes(sender, receiver, modem_home, sizeof(modem_home),
+			    &received) == 1 &&
+		      received.type == FPLINUX_UI_SESSION_MODEM &&
+		      received.modem.signal == 2 &&
+		      !strcmp(received.modem.operator_name, "25002") &&
+		      fplinux_ui_session_send(sender, &received) &&
+		      recv(receiver, wire, sizeof(wire), 0) ==
+			      (ssize_t)sizeof(modem_home) &&
+		      !memcmp(wire, modem_home, sizeof(modem_home)),
+	      "MODEM preserves real signal and operator values on the wire");
 }
 
 int main(void)

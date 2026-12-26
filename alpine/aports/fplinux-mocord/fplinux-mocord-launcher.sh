@@ -121,7 +121,13 @@ manifest_verify() {
 # and permissions as session-storage.c.  Without a card the mount is skipped
 # and the modem falls back to the firmware image in /lib/firmware.
 mount_card() {
-	grep -q ' /mnt/card ' /proc/mounts 2>/dev/null && return 0
+	# session-storage may mount the card first with MS_NOEXEC, which makes
+	# the lazy PROT_EXEC mappings of the CP code fail with EPERM.  Replace
+	# that mount with the application-access mount before staging.
+	if grep -q ' /mnt/card ' /proc/mounts 2>/dev/null; then
+		grep ' /mnt/card ' /proc/mounts | grep -q noexec || return 0
+		umount /mnt/card 2>/dev/null || return 1
+	fi
 	[ -b /dev/mmcblk0p1 ] || return 1
 	app_uid=$(id -u fplinux 2>/dev/null || echo 100)
 	app_gid=$(id -g fplinux 2>/dev/null || echo 102)

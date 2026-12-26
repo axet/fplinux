@@ -1140,8 +1140,8 @@ int fplinux_ui_session_receive(int fd,
 	struct fplinux_ui_session_message decoded = { 0 };
 	CborParser parser;
 	CborValue array, fields;
-	uint64_t type;
-	size_t count;
+	uint64_t type = UINT64_MAX;
+	size_t count = 0;
 	ssize_t received;
 	int frame_fd = -1;
 	int frame_flags;
@@ -1206,7 +1206,7 @@ int fplinux_ui_session_receive(int fd,
 		cbor_value_is_array(&array) &&
 		cbor_value_get_array_length(&array, &count) == CborNoError &&
 		cbor_value_enter_container(&array, &fields) == CborNoError &&
-		get_uint(&fields, FPLINUX_UI_SESSION_CLOCK_REPLY, &type);
+		get_uint(&fields, FPLINUX_UI_SESSION_MODEM, &type);
 	if (valid) {
 		decoded.type = type;
 		valid = (decoded.type == FPLINUX_UI_SESSION_CLOCK_REPLY ?
