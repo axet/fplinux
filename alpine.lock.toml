@@ -12,7 +12,7 @@ source = "alpine_target"
 
 [runtime]
 packages = [
-  "busybox-ifupdown-1.37.0-r32.apk",
+  "busybox-ifupdown-1.37.0-r35.apk",
   "doas-6.8.2-r8.apk",
   "libcap2-2.78-r0.apk",
   "libgcc-15.2.0-r5.apk",
@@ -114,8 +114,8 @@ packages = [
   "binutils-2.45.1-r1.apk",
   "brotli-libs-1.2.1-r0.apk",
   "bsd-compat-headers-0.7.2-r6.apk",
-  "busybox-1.37.0-r32.apk",
-  "busybox-binsh-1.37.0-r32.apk",
+  "busybox-1.37.0-r35.apk",
+  "busybox-binsh-1.37.0-r35.apk",
   "c-ares-1.34.9-r0.apk",
   "ca-certificates-bundle-20261020-r0.apk",
   "dbus-1.16.2-r2.apk",
@@ -251,21 +251,21 @@ bytes = 12020
 
 [[package]]
 repository = "main"
-file = "busybox-1.37.0-r32.apk"
-sha256 = "17d41cd9aabb845169822287dacdee49c38b54250708d8e6218dcdca13a25a19"
-bytes = 504877
+file = "busybox-1.37.0-r35.apk"
+sha256 = "aec017c3be5989027b8bb9db18f16f55dbdaa0d9cffd87833ff31c9ba28aebe3"
+bytes = 505206
 
 [[package]]
 repository = "main"
-file = "busybox-binsh-1.37.0-r32.apk"
-sha256 = "ffb2d841125e675dd4f94e506336ccf393a0bf71be6ebfeef1630bf5c509724c"
-bytes = 1544
+file = "busybox-binsh-1.37.0-r35.apk"
+sha256 = "97d23b9d2a13c215164fdff95616dd630122cc621acd928f1a9761c170cd9cd1"
+bytes = 1541
 
 [[package]]
 repository = "main"
-file = "busybox-ifupdown-1.37.0-r32.apk"
-sha256 = "2ae5835517fa26523e74ddc6f46351eb35a732544b4dff9f5340db07b3a352e5"
-bytes = 1297
+file = "busybox-ifupdown-1.37.0-r35.apk"
+sha256 = "c67a8b63c32e58b07e5869ddd097bc6a01f4eb56583e5e921aa5a40d9ad8ee18"
+bytes = 1299
 
 [[package]]
 repository = "main"

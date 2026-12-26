@@ -1,8 +1,8 @@
 diff --git a/drivers/spi/spi-sprd-adi.c b/drivers/spi/spi-sprd-adi.c
-index 3586fc1..51aa120 100644
+index 3586fc1..cf5152b 100644
 --- a/drivers/spi/spi-sprd-adi.c
 +++ b/drivers/spi/spi-sprd-adi.c
-@@ -5,15 +5,30 @@
+@@ -5,17 +5,32 @@
   */
  
  #include <linux/delay.h>
@@ -22,7 +22,7 @@ index 3586fc1..51aa120 100644
  #include <linux/spi/spi.h>
 +#include <linux/spi/sprd-adi.h>
  #include <linux/sizes.h>
-+
+ 
 +struct sprd_adi;
 +static struct kobject *bootrom_kobj;
 +static struct sprd_adi *bootrom_sadi;
@@ -31,8 +31,10 @@ index 3586fc1..51aa120 100644
 +					    unsigned long action, void *cmd);
 +static void sprd_adi_unregister_bootrom_notifier(void *data);
 +static void sprd_adi_remove_bootrom_sysfs(void *data);
- 
++
  /* Registers definitions for ADI controller */
+ #define REG_ADI_CTRL0			0x4
+ #define REG_ADI_CHN_PRIL		0x8
 @@ -34,7 +49,12 @@
  #define REG_ADI_ARM_CMD_STS		0x3c
  #define REG_ADI_CHN_EN			0x40

@@ -15,7 +15,7 @@ panel = "platforms/ums9117/panels/nv3030-dbi-240x320.toml"
 boot_font = "7x14"
 
 [rootfs]
-packages = ["fplinux-audio", "fplinux-font-terminus-8x16", "fplinux-jack", "fplinux-mocord"]
+packages = ["fplinux-font-terminus-8x16", "fplinux-mocord"]
 
 [linux]
 memory = { base = 0x80800000, size = 0x03600000 }

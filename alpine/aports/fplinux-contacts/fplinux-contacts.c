@@ -64,7 +64,8 @@ static void screen_add_cmd(struct contacts_app *app,
 		.type = type,
 		.label = label,
 		.priority = priority,
-		.keep_visible = keep_visible,
+		.direct = keep_visible,
+		.keep_right_on_clear = keep_visible,
 	};
 
 	if (icon_name)
