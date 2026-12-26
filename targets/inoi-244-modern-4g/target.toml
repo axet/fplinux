@@ -34,6 +34,21 @@ map = "obj/inoi244_linux_bootstrap_map.txt"
 dtb_destination = "inoi244.dtb"
 record_prefix = "INOI244"
 
+# The firmware capsule and initramfs share this arena before the DTB.  Keep
+# 6 MiB for the 2.5 MiB zImage plus its 1 MiB workspace so the 24 MiB arena
+# fits the ~14.2 MiB capsule and ~9.3 MiB initramfs.
+[bootstrap.layout]
+ram_base = 0x80000000
+ram_size = 0x04000000
+kernel_load = 0x82000000
+kernel_entry = 0x82000000
+kernel_size = 0x00600000
+fdt_load = 0x83e00000
+fdt_size = 0x00010000
+framebuffer = 0x83f00000
+framebuffer_size = 0x00100000
+timer_hz = 1000
+
 [adapter]
 backlight_channels = "rgb"
 backlight_level = 0x12
