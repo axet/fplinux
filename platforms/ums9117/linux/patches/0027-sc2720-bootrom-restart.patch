@@ -2,7 +2,7 @@ diff --git a/drivers/spi/spi-sprd-adi.c b/drivers/spi/spi-sprd-adi.c
 index 3caa38c..263c484 100644
 --- a/drivers/spi/spi-sprd-adi.c
 +++ b/drivers/spi/spi-sprd-adi.c
-@@ -578,6 +578,206 @@ static int sprd_adi_restart_sc9860(struct sys_off_data *data)
+@@ -578,6 +578,215 @@ static int sprd_adi_restart_sc9860(struct sys_off_data *data)
  	return sprd_adi_restart(data->cb_data, data->mode, data->cmd, &wdg);
  }
 
@@ -150,6 +150,15 @@ index 3caa38c..263c484 100644
 +	/* The high-priority reboot notifier has already armed the watchdog. */
 +	if (sadi->bootrom_armed)
 +		return NOTIFY_DONE;
++	if (!data->cmd ||
++	    (strncmp(data->cmd, "autodloader", 11) &&
++	     strncmp(data->cmd, "bootrom", 7))) {
++		/* Normal reboot and panic emergency_restart pass NULL/other
++		 * commands.  Arm the PMIC watchdog without sleeping: panic
++		 * restart runs with IRQs disabled and only busy-waits below. */
++		sprd_adi_arm_watchdog_reset(sadi, false, "Reboot");
++		return NOTIFY_DONE;
++	}
 +	return sprd_adi_arm_bootrom_reset(sadi, data->cmd);
 +}
 +
@@ -209,7 +218,7 @@ index 3caa38c..263c484 100644
  static void sprd_adi_hw_init(struct sprd_adi *sadi)
  {
  	struct device_node *np = sadi->dev->of_node;
-@@ -774,6 +974,7 @@ static const struct sprd_adi_data ums9117_data = {
+@@ -774,6 +983,7 @@ static const struct sprd_adi_data ums9117_data = {
  	.slave_offset = ADI_10BIT_SLAVE_OFFSET,
  	.slave_addr_size = ADI_10BIT_SLAVE_ADDR_SIZE,
  	.read_check = sprd_adi_read_check_r3,

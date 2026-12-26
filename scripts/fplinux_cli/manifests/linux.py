@@ -41,7 +41,6 @@ _REPOSITORY_SOURCE_BASE = PurePosixPath()
 
 _FORBIDDEN_STORAGE_DTB_MARKERS = ("spi-nand", "mtd", "ubi", "emmc")
 _FORBIDDEN_STORAGE_CONFIG = (
-    "CONFIG_MTD=y",
     "CONFIG_UBI=y",
     "CONFIG_SCSI=y",
     "CONFIG_ATA=y",

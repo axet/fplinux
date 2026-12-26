@@ -18,7 +18,7 @@ boot_font = "7x14"
 packages = ["fplinux-font-terminus-8x16", "fplinux-mocord"]
 
 [linux]
-memory = { base = 0x80800000, size = 0x03600000 }
+memory = { base = 0x80a00000, size = 0x03400000 }
 dtb = "unisoc/ums9117-inoi-244-modern-4g.dtb"
 debug_dtb = "ums9117-inoi-244-modern-4g.dtb"
 overlay = "linux/overlay"
@@ -48,6 +48,8 @@ fdt_size = 0x00010000
 framebuffer = 0x83f00000
 framebuffer_size = 0x00100000
 timer_hz = 1000
+firmware_phys = 0x83000000
+firmware_size = 0x00e00000
 
 [adapter]
 backlight_channels = "rgb"

@@ -96,6 +96,7 @@ static uint32_t user_len; /* bytes of user.bin mapped at 0x88000200 */
 				 * redirected here, data accesses emulated against it */
 
 static int memfd = -1;
+static int physfd = -1;
 static int fw_freed;
 static const char *dir = "/sdcard/.weaveros/mocord";
 static size_t code_map_len, user_map_len;
@@ -1271,6 +1272,8 @@ static unsigned long nowr_hits;
  * changing them (run-65 asserted at drv_rf_ic_comanche.c:633 because GPTA was
  * reported busy) and the accesses to the GPTA window 0xE0010000..0xE0019000. */
 static int gpta_dbg;
+static int srch_dbg;
+static volatile int prod_hplmn_seen, prod_power_done;
 static int gpta_io_dbg;
 static unsigned long gpta_status_n, gpta_rd_n, gpta_wr_n;
 static unsigned long gpta_status_seen, gpta_status_unrel, gpta_status_dropped;
@@ -1514,7 +1517,7 @@ static void gpta_io_log(int load, uint32_t a, uint32_t v, int size,
 	int first = a >= 0xE0010000u && a < 0xE0010200u;
 	struct sigbuf b = { .fd = 1 };
 
-	if (!gpta_dbg || !gpta_io_dbg)
+	if (!gpta_dbg || gpta_io_dbg != 1)
 		return;
 	if (status) {
 		gpta_status_seen++;
@@ -1600,7 +1603,7 @@ static void wcdma_io_log(int load, uint32_t a, uint32_t v, int size,
 	unsigned long *drop = load ? &wcdma_rd_dropped : &wcdma_wr_dropped;
 	struct sigbuf b = { .fd = 1 };
 
-	if (!gpta_dbg || !gpta_io_dbg)
+	if (!gpta_dbg || gpta_io_dbg != 1)
 		return;
 	(*seen)++;
 	if (*n >= 2048) {
@@ -1631,7 +1634,7 @@ static void e059_io_log(int load, uint32_t a, uint32_t v, int size,
 	unsigned long *drop = load ? &e059_rd_dropped : &e059_wr_dropped;
 	struct sigbuf b = { .fd = 1 };
 
-	if (!gpta_dbg || !gpta_io_dbg)
+	if (!gpta_dbg || gpta_io_dbg != 1)
 		return;
 	(*seen)++;
 	if (*n >= 8192) {
@@ -1653,6 +1656,56 @@ static void e059_io_log(int load, uint32_t a, uint32_t v, int size,
 	sb_puts(&b, " lr ");
 	sb_hex(&b, lr, 0, 1);
 	sb_putc(&b, '\n');
+	sb_flush(&b);
+}
+
+/* Run-151: log MMIO writes that carry stock RAM addresses (hardware DMA
+ * descriptors/buffers) and every write to the WCDMA DMA blocks at 0x6080xxxx.
+ * Only active with MOCORD_IO_DBG!=0 (same gate as gpta/wcdma/e059 I/O logs). */
+static unsigned io_dbg_dma_n, io_dbg_ptr_n, io_dbg_201_n;
+
+static void io_dbg_write(uint32_t a, uint32_t v, int size, uint32_t pc,
+			 uint32_t lr)
+{
+	struct sigbuf b = { .fd = 1 };
+	int dma = a >= 0x60800000u && a < 0x60810000u;
+	int apdma = a >= 0x20100000u && a < 0x20103000u;
+	int ptr = (v >= 0x80800000u && v < 0x85000000u) ||
+		  (v >= 0x88000000u && v < 0x88900000u);
+
+	if (!gpta_dbg || !gpta_io_dbg)
+		return;
+	if (!dma && !apdma && !ptr)
+		return;
+	if (apdma) {
+		if (io_dbg_201_n >= 8192)
+			return;
+		io_dbg_201_n++;
+	} else if (dma) {
+		if (io_dbg_dma_n >= 2048 && !ptr)
+			return;
+		if (io_dbg_dma_n >= 4096)
+			return;
+		io_dbg_dma_n++;
+	} else {
+		/* Skip IRAM memcpy traffic (instruction words look like pointers). */
+		if (a >= 0xE0400000u && a < 0xE0500000u)
+			return;
+		if (io_dbg_ptr_n >= 2048)
+			return;
+		io_dbg_ptr_n++;
+	}
+	sb_puts(&b, "  io-dbg: W");
+	sb_u64(&b, (uint64_t)size * 8);
+	sb_putc(&b, ' ');
+	sb_hex(&b, a, 0, 1);
+	sb_puts(&b, " = ");
+	sb_hex(&b, v, 0, 1);
+	sb_puts(&b, " pc ");
+	sb_hex(&b, pc & ~1u, 0, 1);
+	sb_puts(&b, " lr ");
+	sb_hex(&b, lr, 0, 1);
+	sb_puts(&b, apdma ? " [apdma]\n" : dma ? " [dma]\n" : " [ptr]\n");
 	sb_flush(&b);
 }
 
@@ -1895,6 +1948,7 @@ static void access_reg(mcontext_t *mc, int load, int size, int sign, int rt,
 			}
 			break;
 		}
+		io_dbg_write(a, v, size, mc->arm_pc, mc->arm_lr);
 		if (gpta_dbg && a >= 0xE0010000u && a < 0xE0019000u)
 			gpta_io_log(0, a, v, size, mc->arm_pc, mc->arm_lr);
 		if (gpta_dbg && a >= 0xE00F2000u && a < 0xE00F2100u)
@@ -2222,6 +2276,7 @@ extern uint32_t sigstack_lo, sigstack_hi;
 
 static volatile sig_atomic_t in_segv, segv_read_armed;
 static sigjmp_buf segv_read_jb;
+static unsigned lowvec_log_n;
 
 static void on_segv(int sig, siginfo_t *si, void *ctx)
 {
@@ -2270,7 +2325,9 @@ static void on_segv(int sig, siginfo_t *si, void *ctx)
 	if (fa < 0x2000 &&
 	    (mc->arm_pc & ~1ul) == fa) { /* a jump into on-chip RAM code */
 		uint32_t sp = (uint32_t)mc->arm_sp;
+		int log_it = gpta_dbg || lowvec_log_n < 8;
 
+		if (log_it) {
 		sb_puts(&b, "!! low-vector fetch fa=");
 		sb_hex(&b, fa, 0, 1);
 		sb_puts(&b, " pc=");
@@ -2315,7 +2372,10 @@ static void on_segv(int sig, siginfo_t *si, void *ctx)
 			}
 			sb_putc(&b, '\n');
 		}
-		sb_flush(&b);
+		if (log_it)
+			sb_flush(&b);
+		}
+		lowvec_log_n++;
 		mc->arm_pc = IRAM_ALIAS + fa;
 		in_segv = 0;
 		return;
@@ -2402,6 +2462,11 @@ static void on_segv(int sig, siginfo_t *si, void *ctx)
 				sb_hex(&ob, mc->arm_pc, 0, 1);
 				sb_puts(&ob, " lr ");
 				sb_hex(&ob, mc->arm_lr, 0, 1);
+				sb_puts(&ob, " r0..r7:");
+				for (int i = 0; i < 8; i++) {
+					sb_putc(&ob, ' ');
+					sb_hex(&ob, *reg(mc, i), 8, 0);
+				}
 				sb_putc(&ob, '\n');
 				sb_flush(&ob);
 			}
@@ -2829,6 +2894,9 @@ static uint32_t h_printf(uint32_t fmt, uint32_t a1, uint32_t a2, uint32_t a3)
 	stock_format(line, sizeof(line), str(fmt), regs, 3);
 	if (strstr(line, "GPIO_PROD") || strstr(line, "GPIO_"))
 		gpio_lines++;
+	if (strstr(line, "mn_al[0]:") &&
+	    strstr(line, "CSM_SERVICE_REASON_HPLMN"))
+		prod_hplmn_seen = 1;
 	if (!strncmp(line, "Error",
 		     5) || trace_caller) /* where stock reports it: caller's lr */
 		printf("  stock: %s (from %#x)\n", line,
@@ -3138,6 +3206,14 @@ static uint32_t diag_bank_for_mode(uint32_t mode)
 }
 
 static unsigned soft_dsp_assert_n;
+static int str_ends_with(const char *text, const char *suffix)
+{
+	size_t text_len = strlen(text);
+	size_t suffix_len = strlen(suffix);
+
+	return text_len >= suffix_len &&
+	       !strcmp(text + text_len - suffix_len, suffix);
+}
 static uint32_t h_assert(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
 {
 	uint32_t cur = *(volatile uint32_t *)0x81731F74u;
@@ -3154,9 +3230,9 @@ static uint32_t h_assert(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
 	else if (d)
 		printf("   detail: %s\n", str(d));
 	if (soft_dsp_assert_n < 64 &&
-	    ((!strcmp(str(b), "dspintisr.c") && c == 0x24b) ||
-	     (!strcmp(str(b), "systeminfo.c") && c == 0xb90) ||
-	     (!strcmp(str(b), "wl1c_srch_inter_rat.c") && c == 0x30f))) {
+	    ((str_ends_with(str(b), "dspintisr.c") && c == 0x24b) ||
+	     (str_ends_with(str(b), "systeminfo.c") && c == 0xb90) ||
+	     (str_ends_with(str(b), "wl1c_srch_inter_rat.c") && c == 0x30f))) {
 		soft_dsp_assert_n++;
 		printf("   soft assert #%u (%s:%#x): returning without exit\n",
 		       soft_dsp_assert_n, str(b), c);
@@ -3489,6 +3565,7 @@ static void cli_send(int i, const void *p, size_t len)
  * an empty operator name (the driver's unknown defaults). */
 enum { PC_NONE, PC_CSQ, PC_CREG, PC_COPS, PC_CPIN, PC_CFUN };
 static volatile int prod_active, prod_cmd, prod_done, prod_ok;
+/* Set once the CP answers +CPIN: READY; shared with the search gate. */
 static char prod_line[160], prod_buf[512];
 static size_t prod_llen, prod_blen;
 static volatile unsigned prod_csq_rssi;
@@ -5920,6 +5997,9 @@ static uint32_t h_nand_page_read(uint32_t desc, uint32_t param2,
  * skipping the disable keeps stock from running the rest of its teardown). */
 static uint32_t call_thumb_orig(uint32_t at, void *rehook,
 				uint32_t a, uint32_t b, uint32_t c, uint32_t d);
+static uint32_t call_thumb_orig6(uint32_t at, void *rehook,
+				 uint32_t a, uint32_t b, uint32_t c, uint32_t d,
+				 uint32_t e, uint32_t f);
 static unsigned ldo_off_kept;
 
 static uint32_t h_ldo_off(uint32_t id, uint32_t b, uint32_t c, uint32_t d)
@@ -6335,7 +6415,7 @@ static void srch_ctx_log(const char *tag, unsigned n, uint32_t a,
 {
 	volatile uint32_t *ctx = (volatile uint32_t *)(uintptr_t)0x81a0b9d0u;
 
-	if (!gpta_dbg || n >= 512)
+	if (!srch_dbg || n >= 512)
 		return;
 	printf("  %s#%u t=%u a=%#x b=%#x c=%#x d=%#x lr=%#x ctx=%08x %08x %08x %08x %08x %08x %08x %08x\n",
 	       tag, n, rtp ? (unsigned)(rtp_now() / 1000) : 0, a, b, c, d,
@@ -6359,13 +6439,60 @@ static uint32_t h_srch_eval(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
 	return call_thumb_orig(0x80C6F2DAu, (void *)h_srch_eval, a, b, c, d);
 }
 
+static unsigned dma_snap_n;
+
+static void dma_link_snap(const char *tag)
+{
+	unsigned n;
+
+	if (!gpta_dbg || gpta_io_dbg != 1 || dma_snap_n >= 10)
+		return;
+	n = dma_snap_n++;
+	printf("  dma-snap#%u %s t=%u\n", n, tag,
+	       rtp ? (unsigned)(rtp_now() / 1000) : 0);
+	printf("    dma1 @60800000:");
+	for (unsigned i = 0; i < 24; i++)
+		printf(" %08x", prd(0x60800000u + i * 4u, 4));
+	putchar('\n');
+	printf("    link @60804000:");
+	for (unsigned i = 0; i < 32; i++)
+		printf(" %08x", prd(0x60804000u + i * 4u, 4));
+	putchar('\n');
+	static const uint32_t da[] = {
+		0x8088a000u, 0x8088e000u, 0x80892000u, 0x80893400u,
+	};
+	for (unsigned k = 0; k < sizeof(da) / sizeof(da[0]); k++) {
+		const volatile uint32_t *virt =
+			(const volatile uint32_t *)(uintptr_t)da[k];
+
+		printf("    desc @%08x virt:", da[k]);
+		for (unsigned i = 0; i < 8; i++)
+			printf(" %08x", virt[i]);
+		printf("\n    desc @%08x phys:", da[k]);
+		for (unsigned i = 0; i < 8; i++)
+			printf(" %08x", prd(da[k] + i * 4u, 4));
+		putchar('\n');
+	}
+	fflush(stdout);
+}
+
 static uint32_t h_srch_start(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
 {
 	unsigned n = srch_start_n++;
 	uint32_t r;
+	/* Stock passes args 5..7 on the caller stack ([sp], [sp+4], ...).
+	 * 0x80c9401c reads them as its 5th/6th args (r9/r5); the 6th is the
+	 * card id checked by the wl1c_srch_iram.c Card_ID assert. */
+	const uint32_t *stk = (const uint32_t *)(uintptr_t)(hook_caller_sp + 16);
+	uint32_t e = stk[0], f = stk[1];
 
 	srch_ctx_log("srch-start", n, a, b, c, d);
-	r = call_thumb_orig(0x80C9401Cu, (void *)h_srch_start, a, b, c, d);
+	if (n < 4)
+		dma_link_snap("srch-start-in");
+	r = call_thumb_orig6(0x80C9401Cu, (void *)h_srch_start, a, b, c, d,
+			     e, f);
+	if (n < 4)
+		dma_link_snap("srch-start-out");
 	/* Run-129: the stock flow only invokes the search-result step once per
 	 * WRCC request, so stage 2/3 results are never read.  Record every
 	 * issued command and let the search service thread call the stock
@@ -6389,32 +6516,33 @@ static uint32_t h_srch_result(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
 
 	uint64_t t0;
 	uint32_t r;
-	sigset_t block, old;
 
-	if (gpta_dbg && n < 128)
+	if (srch_dbg && n < 128)
 		printf("  srch-result#%u t=%u wait<=30ms a=%#x b=%#x lr=%#x\n",
 		       n, rtp ? (unsigned)(rtp_now() / 1000) : 0, a, b,
 		       hook_lr_at_depth());
-	/* Run-127: keep the result read from being preempted by a task switch
-	 * or interrupt while the hardware fills the block.
-	 * Run-136: the search service already waits 35 ms after srch-start, so
+	/* Run-136: the search service already waits 35 ms after srch-start, so
 	 * only wait for the remainder of the ~30 ms hardware-fill window when
-	 * this result read is entered early.  A full 30 ms spin on every stage
-	 * blocked the DSP interrupt for ~270 ms across the run-135 scan burst
-	 * and tripped dspintisr.c:0x24b. */
-	sigemptyset(&block);
-	sigaddset(&block, SIG_SWITCH);
-	sigaddset(&block, SIG_IRQ);
-	sigaddset(&block, SIG_TICK);
-	sigaddset(&block, SIG_HW);
-	sigprocmask(SIG_BLOCK, &block, &old);
+	 * this result read is entered early.  Do NOT block SIG_SWITCH/IRQ/TICK/
+	 * HW while spinning: a 25-30 ms block stalled stock context switches
+	 * and the GSM DSP ISR long enough to trip dspintisr.c:0x24b. */
 	t0 = rtp_now();
 	while (srch_start_ms &&
 	       (uint32_t)(mono_ms() - srch_start_ms) < 30u &&
 	       rtp_now() - t0 < 35000u)
 		;
 	r = call_thumb_orig(0x80CA5CE6u, (void *)h_srch_result, a, b, c, d);
-	sigprocmask(SIG_SETMASK, &old, NULL);
+	if (srch_dbg && n < 128) {
+		const volatile uint32_t *ctx =
+			(const volatile uint32_t *)(uintptr_t)0x81a0b9d0u;
+
+		printf("  srch-result#%u -> %#x ctx=%08x %08x %08x %08x %08x %08x %08x %08x\n",
+		       n, r, ctx[0], ctx[1], ctx[2], ctx[3], ctx[4],
+		       ctx[5], ctx[6], ctx[7]);
+		fflush(stdout);
+	}
+	if (n == 0 || n == 1 || n == 8)
+		dma_link_snap("srch-result-out");
 	return r;
 }
 
@@ -6423,12 +6551,12 @@ static uint32_t h_srch_reset(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
 	unsigned n = srch_reset_n++;
 
 	if (dc6_skip_reset) {
-		if (gpta_dbg && n < 128)
+		if (srch_dbg && n < 128)
 			printf("  srch-reset#%u t=%u card=%u skipped (dc6 type2)\n",
 			       n, rtp ? (unsigned)(rtp_now() / 1000) : 0, a);
 		return 0;
 	}
-	if (gpta_dbg && n < 128) {
+	if (srch_dbg && n < 128) {
 		int d = in_hook;
 		uint32_t sp = (d > 0 && d < HOOK_DEPTH_MAX) ?
 				      hook_frame_sp[d] : hook_caller_sp;
@@ -6464,7 +6592,7 @@ static uint32_t h_srch_init(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
 {
 	unsigned n = srch_init_n++;
 
-	if (gpta_dbg && n < 128)
+	if (srch_dbg && n < 128)
 		printf("  srch-init#%u t=%u a=%#x b=%#x c=%#x d=%#x lr=%#x\n", n,
 		       rtp ? (unsigned)(rtp_now() / 1000) : 0, a, b, c, d,
 		       hook_lr_at_depth());
@@ -6475,7 +6603,7 @@ static uint32_t h_srch_store(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
 {
 	unsigned n = srch_store_n++;
 
-	if (gpta_dbg && n < 128) {
+	if (srch_dbg && n < 128) {
 		printf("  srch-store#%u t=%u card=%u src=%#x lr=%#x", n,
 		       rtp ? (unsigned)(rtp_now() / 1000) : 0, a, b,
 		       hook_lr_at_depth());
@@ -7166,6 +7294,22 @@ static void later_entry(uint32_t arg)
 				AT_LINK, strlen(later[i].at), later[i].at);
 			continue;
 		}
+		/* Wait for the card-0 CSM HPLMN indication before starting
+		 * the protocol.  On this kernel the CP otherwise sends its
+		 * initial search request before the SIM HPLMN is known and
+		 * falls back to limited service on a forbidden 2G network.
+		 * Keep the window bounded so a missing SIM still powers on. */
+		if (later[i].fn == 0x810706EAu) {
+			uint64_t pw0 = rtp_now();
+
+			while (!prod_hplmn_seen &&
+			       rtp_now() - pw0 < 25000000u)
+				((uint32_t (*)(uint32_t))TX_THREAD_SLEEP)(10);
+			printf("  later: power-on wait hplmn=%d after %u ms\n",
+			       prod_hplmn_seen,
+			       rtp ? (unsigned)((rtp_now() - pw0) / 1000) : 0);
+			fflush(stdout);
+		}
 		virq_off = 1;
 		printf("> at %u ms: %#x(%#x, %#x)\n", now, later[i].fn,
 		       later[i].a[0], later[i].a[1]);
@@ -7176,6 +7320,8 @@ static void later_entry(uint32_t arg)
 			uintptr_t)(later[i].fn |
 				   1))(later[i].a[0], later[i].a[1],
 				       later[i].a[2], later[i].a[3]);
+		if (later[i].fn == 0x810706EAu)
+			prod_power_done = 1;
 		virq_off = 1;
 		printf("  %#x returned %#x\n", later[i].fn, r);
 		fflush(stdout);
@@ -7283,7 +7429,7 @@ static void search_entry(uint32_t arg)
 				uint32_t idx = ctx[6], r;
 
 				srch_svc_n++;
-				if (gpta_dbg && srch_svc_n < 256)
+				if (srch_dbg && srch_svc_n < 256)
 					printf("  srch-svc#%u t=%u seq=%u idx=%u\n",
 					       srch_svc_n, now, seq, idx);
 				fflush(stdout);
@@ -7291,11 +7437,16 @@ static void search_entry(uint32_t arg)
 						   uint32_t, uint32_t))(
 					     uintptr_t)0x80C95775u)(
 					0, 0, 0, 0);
-				if (gpta_dbg && srch_svc_n < 256)
+				if (srch_dbg && srch_svc_n < 256)
 					printf("  srch-svc#%u -> %#x\n",
 					       srch_svc_n, r);
+				/* Mark done only after the stock result step
+				 * actually ran.  Marking it done while the
+				 * search context was not ready dropped that
+				 * stage and left the scan incomplete (camping
+				 * on an incomplete/non-home cell). */
+				srch_done_seq = seq;
 			}
-			srch_done_seq = seq;
 		}
 		/* Run-134: natural completion message reaches the WL1C
 		 * wrapper, but the wrapper can take its early-return path.
@@ -7309,7 +7460,7 @@ static void search_entry(uint32_t arg)
 			    srch_iram_eval_n == iram_eval_at_req) {
 				uint32_t mask = iram_req_mask;
 
-				if (gpta_dbg && iram_forced_n < 128)
+				if (srch_dbg && iram_forced_n < 128)
 					printf("  iram-force#%u t=%u seq=%u direct subtype=3 mask=%#x bankmsg=%u\n",
 					       iram_forced_n++, now, iseq,
 					       mask, srch_bank_msg_n);
@@ -7475,6 +7626,37 @@ static void producer_entry(uint32_t arg)
 		       *(volatile uint32_t *)0x8173B984u);
 		fflush(stdout);
 		break;
+	}
+	/* Do not inject AT traffic before the protocol power-on; the CP's
+	 * SIM/power sequencing expects the AT task to be quiet until then. */
+	while (!prod_power_done)
+		((uint32_t (*)(uint32_t))TX_THREAD_SLEEP)(10);
+	printf("  producer: power-on done\n");
+	fflush(stdout);
+	/* Wait for SIM readiness first, polling quickly so the modem search
+	 * path does not start on a half-initialized SIM.  Give up after 30 s
+	 * so a missing/broken SIM still lets the normal producer run. */
+	{
+		int logged = 0, sim_ok = 0;
+		uint64_t sw0 = rtp_now();
+
+		while (!sim_ok && rtp_now() - sw0 < 30000000u) {
+			if (!logged) {
+				printf("  producer: waiting for SIM (+CPIN?)\n");
+				fflush(stdout);
+				logged = 1;
+			}
+			if (prod_send(PC_CPIN, "AT+CPIN?"))
+				sim_ok = 1;
+			if (!sim_ok)
+				((uint32_t (*)(uint32_t))TX_THREAD_SLEEP)(100);
+		}
+		if (sim_ok) {
+			printf("  producer: SIM ready\n");
+		} else {
+			printf("  producer: SIM not ready after 30s\n");
+		}
+		fflush(stdout);
 	}
 	for (;;) {
 		int csq_ok = prod_send(PC_CSQ, "AT+CSQ");
@@ -8649,6 +8831,7 @@ extern void hook_common(void);
 uint32_t hook_fn;
 uint64_t hook_dispatch(uint32_t a, uint32_t b, uint32_t c, uint32_t d);
 static unsigned long hook_slow_n;
+static uint32_t orig_copy_us, orig_call_us, orig_rehook_us;
 static uint32_t hook_lr_at_depth(void)
 {
 	int d = in_hook;
@@ -8678,10 +8861,11 @@ uint64_t hook_dispatch(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
 		rtp_log(EV_LONG2 + 4, fn, (uint32_t)t0);
 		rtp_log(EV_LONG2 + 5, ((const uint32_t *)(uintptr_t)sp)[3], a);
 		rtp_log(14, f0, DSP_SLEEP_FLAG);
-		if (hook_slow_n <= 20)
-			printf("  slow hook %#x(%#x, %#x, %#x) %llu us, caller %#x\n",
+		if (hook_slow_n <= 40)
+			printf("  slow hook %#x(%#x, %#x, %#x) %llu us, caller %#x [orig copy=%u call=%u rehook=%u]\n",
 			       fn, a, b, c, (unsigned long long)t0,
-			       ((const uint32_t *)(uintptr_t)sp)[3]);
+			       ((const uint32_t *)(uintptr_t)sp)[3],
+			       orig_copy_us, orig_call_us, orig_rehook_us);
 	}
 	return r;
 }
@@ -8729,8 +8913,13 @@ static const struct {
 	{ "wrcc_cb", h_wrcc_cb, 0 },
 	{ "workmode_set", h_workmode_set, 0 },
 	{ "rf_temp", h_rf_temp, 0 },
-	{ "srch_result", h_srch_result, 0 },
-	{ "srch_reset", h_srch_reset, 0 },
+	/* Raw entry hooks run on the stock task's own stack without in_hook,
+	 * so stock task switches and DSP interrupts stay preemptible during
+	 * their long original calls (original m_dc6/iaram_req/srch_result can
+	 * take 5-30 ms; in_hook used to defer the DSP ISR past its 4.6 ms
+	 * deadline and trip dspintisr.c:0x24b). */
+	{ "srch_result", h_srch_result, 1 },
+	{ "srch_reset", h_srch_reset, 1 },
 	{ "srch_init", h_srch_init, 0 },
 	{ "srch_store", h_srch_store, 0 },
 	{ "srch_step", h_srch_step, 0 },
@@ -8756,10 +8945,10 @@ static const struct {
 	{ "srch_407a", h_srch_proc407a, 0 },
 	{ "srch_4012", h_srch_proc4012, 0 },
 	{ "m_c42", h_m_c42, 0 },
-	{ "m_dc6", h_m_dc6, 0 },
+	{ "m_dc6", h_m_dc6, 1 },
 	{ "m_f88", h_m_f88, 0 },
 	{ "m_710", h_m_710, 0 },
-	{ "iram_req", h_iram_req, 0 },
+	{ "iram_req", h_iram_req, 1 },
 	{ "iram_cfg", h_iram_cfg, 0 },
 	{ "iram_b0", h_iram_b0, 0 },
 	{ "iram_b1", h_iram_b1, 0 },
@@ -8823,6 +9012,7 @@ static uint32_t call_thumb_orig(uint32_t at, void *rehook,
 	uint32_t *p = (uint32_t *)(uintptr_t)(at & ~1u);
 	unsigned i;
 	uint32_t ret;
+	uint64_t t0 = rtp ? rtp_now() : 0, t1, t2, t3;
 
 	(void)rehook;
 	for (i = 0; i < n_hooked; i++)
@@ -8832,8 +9022,43 @@ static uint32_t call_thumb_orig(uint32_t at, void *rehook,
 		return 0;
 	memcpy(p, hooked[i].orig, 12);
 	__builtin___clear_cache((char *)p, (char *)p + 12);
+	t1 = rtp ? rtp_now() : 0;
 	ret = ((uint32_t (*)(uint32_t, uint32_t, uint32_t, uint32_t))(
 		       uintptr_t)(at | 1u))(a, b, c, d);
+	t2 = rtp ? rtp_now() : 0;
+	call_thumb_rehook(at, i);
+	t3 = rtp ? rtp_now() : 0;
+	if (rtp) {
+		orig_copy_us = (uint32_t)(t1 - t0);
+		orig_call_us = (uint32_t)(t2 - t1);
+		orig_rehook_us = (uint32_t)(t3 - t2);
+	}
+	return ret;
+}
+
+/* Some stock functions take more than four arguments; callers pass args
+ * 5+ on the stack.  The normal hook trampoline replaces the function entry
+ * with a C callback that only forwards r0..r3, so such hooks must copy the
+ * extra stack arguments from the original caller frame and pass them on. */
+static uint32_t call_thumb_orig6(uint32_t at, void *rehook,
+				 uint32_t a, uint32_t b, uint32_t c, uint32_t d,
+				 uint32_t e, uint32_t f)
+{
+	uint32_t *p = (uint32_t *)(uintptr_t)(at & ~1u);
+	unsigned i;
+	uint32_t ret;
+
+	(void)rehook;
+	for (i = 0; i < n_hooked; i++)
+		if (hooked[i].at == at || hooked[i].at == (at & ~1u))
+			break;
+	if (i == n_hooked)
+		return 0;
+	memcpy(p, hooked[i].orig, 12);
+	__builtin___clear_cache((char *)p, (char *)p + 12);
+	ret = ((uint32_t (*)(uint32_t, uint32_t, uint32_t, uint32_t,
+			     uint32_t, uint32_t))(uintptr_t)(at | 1u))(
+		a, b, c, d, e, f);
 	call_thumb_rehook(at, i);
 	return ret;
 }
@@ -9572,10 +9797,33 @@ static void make_hook_page_writable(uint32_t at)
 		die("mprotect hook %#x: %s", at, strerror(errno));
 }
 
+static int hook_skipped(const char *name)
+{
+	const char *s = getenv("MOCORD_SKIP_HOOKS");
+
+	if (!s || !*s)
+		return 0;
+	while (*s) {
+		const char *e;
+		size_t len;
+
+		while (*s == ',' || *s == ' ')
+			s++;
+		e = s;
+		while (*e && *e != ',' && *e != ' ')
+			e++;
+		len = (size_t)(e - s);
+		if (len && strlen(name) == len && !strncmp(s, name, len))
+			return 1;
+		s = e;
+	}
+	return 0;
+}
+
 static void load_hooks(void)
 {
 	char path[512], name[64];
-	unsigned addr, n = 0;
+	unsigned addr, n = 0, skipped = 0;
 	FILE *f;
 
 	snprintf(path, sizeof(path), "%s/hooks.txt", dir);
@@ -9591,6 +9839,10 @@ static void load_hooks(void)
 				break;
 		if (i == sizeof(impls) / sizeof(impls[0]))
 			die("hooks.txt: unknown %s", name);
+		if (hook_skipped(name)) {
+			skipped++;
+			continue;
+		}
 		if (n_hooked == 128)
 			die("too many hooks");
 		hooked[n_hooked].at = addr;
@@ -9614,12 +9866,20 @@ static void load_hooks(void)
 		n++;
 	}
 	fclose(f);
-	printf("%u stock functions replaced\n", n);
+	printf("%u stock functions replaced%s%s\n", n,
+	       skipped ? " (skipped " : "", skipped ? ")" : "");
+	if (skipped)
+		printf("  skipped hooks by MOCORD_SKIP_HOOKS: %u\n", skipped);
 }
 
 static void install_debug_hooks(void)
 {
 	const char *e = getenv("MOCORD_GPTADBG");
+	const char *sd = getenv("MOCORD_SRCHDBG");
+
+	if (sd && *sd && strcmp(sd, "0"))
+		srch_dbg = 1;
+
 	struct {
 		uint32_t at;
 		void *fn;
@@ -10352,6 +10612,42 @@ static void sdlog_start(void)
 	}
 }
 
+/* Diagnostic mapping toggle: MOCORD_DMA may contain tokens such as
+ * "low=anon wrx=anon i2c=anon", "low=mem", "low=wc" (or "all=anon").
+ * 0 = anonymous fallback, 1 = /dev/mocphys write-combine, 2 = /dev/mem. */
+static int dma_wrx_mode = 2, dma_i2c_mode = 2;
+
+static int dma_map_mode(const char *name)
+{
+	const char *s = getenv("MOCORD_DMA");
+	char key[32];
+
+	if (!s || !*s)
+		return physfd >= 0 ? 1 : 2;
+	if (strstr(s, "all=anon"))
+		return 0;
+	snprintf(key, sizeof(key), "%s=anon", name);
+	if (strstr(s, key))
+		return 0;
+	snprintf(key, sizeof(key), "%s=mem", name);
+	if (strstr(s, key))
+		return 2;
+	snprintf(key, sizeof(key), "%s=wc", name);
+	if (strstr(s, key))
+		return 1;
+	return physfd >= 0 ? 1 : 2;
+}
+
+static int dma_mode_fd(int mode)
+{
+	return mode == 1 && physfd >= 0 ? physfd : memfd;
+}
+
+static const char *dma_mode_name(int mode)
+{
+	return mode == 0 ? "anon" : (mode == 1 && physfd >= 0 ? "wc" : "mem");
+}
+
 static void setup(const char *fake)
 {
 	fake_hw = fake != NULL;
@@ -10403,6 +10699,16 @@ static void setup(const char *fake)
 		memfd = open("/dev/mem", O_RDWR | O_SYNC);
 		if (memfd < 0)
 			die("/dev/mem: %s", strerror(errno));
+		/* UMS9117 modem driver remaps CP/DSP physical windows with
+		 * pgprot_writecombine: Normal non-cacheable memory, unlike
+		 * /dev/mem's strongly-ordered mapping of non-RAM PFNs.  That
+		 * keeps the CP's unaligned accesses trap-free and is still
+		 * coherent with the baseband DMA masters. */
+		physfd = open("/dev/mocphys", O_RDWR);
+		if (physfd >= 0)
+			printf("setup: /dev/mocphys write-combine mappings enabled\n");
+		else
+			perror("open /dev/mocphys");
 		fd = open("/proc/sys/vm/mmap_min_addr", O_WRONLY);
 		if (fd >= 0) {
 			if (write(fd, "0\n", 2) < 0)
@@ -10414,24 +10720,80 @@ static void setup(const char *fake)
 	map_fixed(IRAM_ALIAS, 0x2000, PROT_READ | PROT_WRITE | PROT_EXEC,
 		  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	load_file("iram.bin", IRAM_ALIAS, 0x2000);
+	{
+		const char *lm = getenv("MOCORD_LOWMAP");
+		int lowmap_on = lm && !strcmp(lm, "1");
+
+		/* ARM Linux cannot map the first two pages at VA 0 (mmap returns
+		 * EINVAL even with mmap_min_addr=0), so the default remains the
+		 * on-demand low-vector redirect below; keep the direct-map try
+		 * as an opt-in diagnostic. */
+		if (lowmap_on) {
+			void *p0 = mmap(NULL, 0x2000,
+					PROT_READ | PROT_WRITE | PROT_EXEC,
+					MAP_PRIVATE | MAP_ANONYMOUS |
+						MAP_FIXED,
+					-1, 0);
+
+			if (p0 == (void *)0) {
+				load_file("iram.bin", 0u, 0x2000);
+				printf("setup: low IRAM direct map on\n");
+			} else {
+				if (p0 != MAP_FAILED)
+					munmap(p0, 0x2000);
+				printf("setup: low IRAM direct map fallback (mmap 0 failed: %s)\n",
+				       strerror(errno));
+			}
+		}
+	}
 	map_fixed(0x2000, 0x1E000, PROT_READ | PROT_WRITE, MAP_SHARED, memfd,
 		  0x2000);
 	/* 0x80000000..0x80800000 is CP/DSP SRAM outside Linux's memory node
-	 * (0x80800000..0x83E00000); 0x80800000..CODE_VA overlaps Linux RAM, so
-	 * use private zeroed anonymous pages for stock's descriptor-cleared
-	 * windows instead of exposing the kernel's RAM through /dev/mem. */
+	 * (0x80a00000..0x83E00000). */
 	map_fixed(0x80000000u, 0x80800000u - 0x80000000u,
 		  PROT_READ | PROT_WRITE, MAP_SHARED, memfd,
 		  (off_t)0x80000000u);
-	map_fixed(0x80800000u, CODE_VA - 0x80800000u, PROT_READ | PROT_WRITE,
-		  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-	/* INOI CP descriptor records 3..5: these physical SRAM windows are
-	 * zero-filled by the stock CP bootstrap, which mocord skips. The first
-	 * one is a /dev/mem mapping (device memory): musl's memset uses
-	 * unaligned stores, which fault there, so use aligned stores. */
-	safe_memset((void *)0x80000000u, 0, 0x20000);
-	memset((void *)0x80874000u, 0, 0x6000);
-	memset((void *)0x8088A000u, 0, 0x30000);
+	/* The stock CP's low 2 MiB (0x80800000..0x80a00000) is DMA shared
+	 * memory: WL2/WCDMA link engines and the RF blocks write there using
+	 * the CP's numeric addresses as physical addresses.  Linux's memory
+	 * node now starts at 0x80a00000, so map this window VA==PA through
+	 * /dev/mem; every hardware write lands in the CP's own view instead of
+	 * corrupting unrelated Linux pages. */
+	{
+		int low_mode = dma_map_mode("low");
+		int wrx_mode = dma_map_mode("wrx");
+		int i2c_mode = dma_map_mode("i2c");
+		int low_mem = low_mode != 0;
+
+		printf("setup: dma map low=%s wrx=%s i2c=%s\n",
+		       dma_mode_name(low_mode), dma_mode_name(wrx_mode),
+		       dma_mode_name(i2c_mode));
+		if (low_mem) {
+			map_fixed(0x80800000u, 0x80A00000u - 0x80800000u,
+				  PROT_READ | PROT_WRITE, MAP_SHARED,
+				  dma_mode_fd(low_mode),
+				  (off_t)0x80800000u);
+			/* Remainder up to CODE_VA is ordinary CP data. */
+			map_fixed(0x80A00000u, CODE_VA - 0x80A00000u,
+				  PROT_READ | PROT_WRITE,
+				  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		} else {
+			map_fixed(0x80800000u, CODE_VA - 0x80800000u,
+				  PROT_READ | PROT_WRITE,
+				  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		}
+		/* INOI CP descriptor records 3..5: these physical SRAM windows
+		 * are zero-filled by the stock CP bootstrap, which mocord skips.
+		 * The /dev/mem mappings are device or write-combine memory: use
+		 * aligned stores only (musl's memset uses unaligned stores). */
+		safe_memset((void *)0x80000000u, 0, 0x20000);
+		if (low_mem)
+			safe_memset((void *)0x80800000u, 0, 0x200000u);
+		memset((void *)0x80874000u, 0, 0x6000);
+		memset((void *)0x8088A000u, 0, 0x30000);
+		dma_wrx_mode = wrx_mode;
+		dma_i2c_mode = i2c_mode;
+	}
 
 	/* Map the CP code lazily from the verified staged file.  lock_memory()
 	 * marks CODE_VA..DATA_HI MLOCK_ONFAULT; MOCORD_PREFAULT=1 then touches
@@ -10503,6 +10865,15 @@ static void setup(const char *fake)
 		  PROT_READ | PROT_WRITE | PROT_EXEC,
 		  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
 	load_file("rw.bin", RW_VA, 0x61194);
+	/* WRX receives WCDMA samples by DMA to 0x81a9f0c0..0x81aa30c0.  That
+	 * range is inside CP data and reserved in the DTB: map it VA==PA so
+	 * the hardware writes reach the CP's buffers instead of Linux RAM. */
+	if (dma_wrx_mode) {
+		map_fixed(0x81A9F000u, 0x5000u, PROT_READ | PROT_WRITE,
+			  MAP_SHARED, dma_mode_fd(dma_wrx_mode),
+			  (off_t)0x81A9F000u);
+		safe_memset((void *)0x81A9F000u, 0, 0x5000u);
+	}
 	/* INOI AP image: user.bin is prepared with a 0x200-byte zero prefix
 	 * so its payload (runtime base 0x88000200) maps directly at
 	 * 0x88000000.  Keep it as a verified clean file mapping (not an
@@ -10530,6 +10901,15 @@ static void setup(const char *fake)
 	/* INOI CP descriptor record 8 (zero 0x82fe0000/0x20000) lies inside
 	 * this anonymous pool range; make it explicitly zero. */
 	memset((void *)0x82FE0000u, 0, 0x20000);
+	/* The stock CP feeds its I2C transfers through the AP DMA engine with
+	 * source buffer 0x82dbc580.  Map that reserved pool page VA==PA so the
+	 * hardware reads the CP's data; all other pool pages stay anonymous. */
+	if (dma_i2c_mode) {
+		map_fixed(0x82DBC000u, PG, PROT_READ | PROT_WRITE,
+			  MAP_SHARED, dma_mode_fd(dma_i2c_mode),
+			  (off_t)0x82DBC000u);
+		safe_memset((void *)0x82DBC000u, 0, PG);
+	}
 	map_fixed(POOL_VA, POOL_SIZE, PROT_READ | PROT_WRITE,
 		  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
 
@@ -11014,6 +11394,22 @@ static void lock_memory(void)
 				printf("user image %#x+%zu locked on fault (MemAvailable %ld kB, hooks kept)\n",
 				       0x88000000u, user_map_len,
 				       mem_available_kb());
+		}
+		{
+			const char *pu = getenv("MOCORD_PREFAULT_USER");
+
+			if (pu && strcmp(pu, "0") && user_len) {
+				volatile uint8_t sum = 0;
+
+				for (uint32_t a = 0x88000000u;
+				     a < 0x88000000u + (uint32_t)user_map_len;
+				     a += PG)
+					sum += *(volatile uint8_t *)(uintptr_t)a;
+				(void)sum;
+				printf("user image prefaulted (%u kB, MemAvailable %ld kB)\n",
+				       (unsigned)(user_map_len / 1024),
+				       mem_available_kb());
+			}
 		}
 	}
 	e = getenv("MOCORD_PREFAULT");

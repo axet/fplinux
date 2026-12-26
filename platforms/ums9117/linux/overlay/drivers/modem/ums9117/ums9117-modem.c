@@ -30,6 +30,7 @@
 #include <linux/ioport.h>
 #include <linux/kernel.h>
 #include <linux/mailbox_client.h>
+#include <linux/miscdevice.h>
 #include <linux/memblock.h>
 #include <linux/mfd/syscon.h>
 #include <linux/mm.h>
@@ -3031,6 +3032,45 @@ static struct attribute *modem_attrs[] = {
 };
 ATTRIBUTE_GROUPS(modem);
 
+/*
+ * Small user-space window onto the CP/DSP physical memory shared with the
+ * baseband hardware.  /dev/mem maps non-RAM PFNs strongly ordered on ARM,
+ * where the CP's normal unaligned loads/stores take alignment faults (and
+ * are extremely slow).  remap_pfn_range with pgprot_writecombine gives
+ * Normal non-cacheable memory: DMA coherent, unaligned accesses work.
+ * Offsets are physical addresses; only CP/DSP DRAM below Linux's top is
+ * exposed.
+ */
+#define MOCPHYS_START 0x80000000UL
+#define MOCPHYS_END   0x84000000UL
+
+static int ums9117_mocphys_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	unsigned long size = vma->vm_end - vma->vm_start;
+	unsigned long phys = (unsigned long)vma->vm_pgoff << PAGE_SHIFT;
+	unsigned long pfn = (unsigned long)vma->vm_pgoff;
+	pgprot_t prot = pgprot_writecombine(vma->vm_page_prot);
+
+	if (phys < MOCPHYS_START || phys + size > MOCPHYS_END)
+		return -EINVAL;
+	if (phys & ~PAGE_MASK)
+		return -EINVAL;
+	vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
+	return remap_pfn_range(vma, vma->vm_start, pfn, size, prot);
+}
+
+static const struct file_operations ums9117_mocphys_fops = {
+	.owner = THIS_MODULE,
+	.mmap = ums9117_mocphys_mmap,
+};
+
+static struct miscdevice ums9117_mocphys_dev = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "mocphys",
+	.fops = &ums9117_mocphys_fops,
+	.mode = 0600,
+};
+
 static int ums9117_modem_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -3216,6 +3256,11 @@ static int ums9117_modem_probe(struct platform_device *pdev)
 	ret = sysfs_create_groups(&dev->kobj, modem_groups);
 	if (ret)
 		goto out_status;
+	ret = misc_register(&ums9117_mocphys_dev);
+	if (ret) {
+		sysfs_remove_groups(&dev->kobj, modem_groups);
+		goto out_status;
+	}
 	return 0;
 
 out_status:
@@ -3232,6 +3277,7 @@ static void ums9117_modem_remove(struct platform_device *pdev)
 {
 	struct ums9117_modem *modem = platform_get_drvdata(pdev);
 
+	misc_deregister(&ums9117_mocphys_dev);
 	sysfs_remove_groups(&pdev->dev.kobj, modem_groups);
 	destroy_status(modem);
 	if (modem->dsp_chan)

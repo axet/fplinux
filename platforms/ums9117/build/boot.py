@@ -217,6 +217,12 @@ def _check_ram_payload(inputs: BootstrapInputs, initramfs: Path, layout: dict[st
     required_bytes = initramfs.stat().st_size + ((capsule_bytes + 3) & ~3)
     if required_bytes > layout["fdt_load"] - initramfs_start:
         fail("UMS9117 initramfs and device data do not fit between zImage and DTB")
+    firmware_size = layout.get("firmware_size", 0)
+    if firmware_size:
+        if capsule_bytes > firmware_size:
+            fail("UMS9117 device data capsule does not fit in the firmware RAM window")
+        if initramfs.stat().st_size > layout["firmware_phys"] - initramfs_start:
+            fail("UMS9117 initramfs does not fit below the firmware RAM window")
 
 
 def build_bootstrap(build: BootRecipe, inputs: BootstrapInputs, *, work: Path) -> BootstrapBuild:

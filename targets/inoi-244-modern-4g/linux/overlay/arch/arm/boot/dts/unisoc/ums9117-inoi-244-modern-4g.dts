@@ -18,17 +18,39 @@
 / {
 	/*
 	 * Linux RAM starts above the stock CEVA DSP load windows
-	 * (GSM 0x80100000..0x803fffff, LTE 0x80448000..0x8072bfff).
-	 * The decompressor derives PHYS_OFFSET from this base, so keeping it
-	 * below 0x80800000 would put the running kernel inside the GSM region
-	 * and any DSP image copy would overwrite live kernel memory.
+	 * (GSM 0x80100000..0x803fffff, LTE 0x80448000..0x8072bfff) and above
+	 * the stock CP's low 2 MiB shared-memory/DMA window
+	 * (0x80800000..0x80a00000).  The modem process maps that low window
+	 * through /dev/mem at the same virtual and physical addresses: the
+	 * baseband DMA engines see CP virtual addresses as physical addresses,
+	 * so keeping Linux RAM away from it prevents DMA from corrupting live
+	 * kernel/user pages.  The decompressor derives PHYS_OFFSET from this
+	 * base, so the kernel image also stays clear of the CP low window.
+	 *
+	 * The top 14 MiB before the DTB is the firmware RAM window.  Bootstrap
+	 * copies firmware.squashfs there and Linux mounts it directly through
+	 * phram/mtdblock, so the large capsule never needs a duplicate copy in
+	 * the initramfs or rootfs.  The window is reserved only until the
+	 * launcher has staged the modem images and released the phram device.
 	 */
-	memory@80800000 {
+	memory@80a00000 {
 		device_type = "memory";
-		reg = <0x80800000 0x03600000>;
+		reg = <0x80a00000 0x03400000>;
+	};
+
+	firmware_ram: firmware-ram@83000000 {
+		compatible = "phram";
+		label = "firmware";
+		reg = <0x83000000 0x00e00000>;
+		fplinux,reclaimable;
 	};
 
 	reserved-memory {
+		/* Bootstrap-loaded firmware squashfs; reclaimed after staging. */
+		firmware_window: firmware-window@83000000 {
+			reg = <0x83000000 0x00e00000>;
+		};
+
 		/* Carve out the stock CEVA DSP load regions for the modem loader. */
 		dsp_gsm: dsp-gsm@80100000 {
 			reg = <0x80100000 0x00300000>;
@@ -77,6 +99,23 @@
 
 		adx_misc: adx-misc@81e4a000 {
 			reg = <0x81e4a000 0x00002000>;
+		};
+
+		/*
+		 * Baseband DMA windows that live above the CP low shared-memory
+		 * window.  Neither is no-map: the modem process maps them through
+		 * /dev/mem (write-combining) at the same VA as PA so hardware DMA
+		 * writes reach the process's CP memory.  Reserve them from the buddy
+		 * allocator so Linux does not reuse the physical pages.
+		 */
+		cp_dma_wrx: cp-dma-wrx@81a9f000 {
+			/* WRX 8 x 0x800-byte receive buffers, 0x81a9f0c0..0x81aa30c0 */
+			reg = <0x81a9f000 0x00005000>;
+		};
+
+		cp_dma_i2c: cp-dma-i2c@82dbc000 {
+			/* AP DMA I2C source buffer at 0x82dbc580 */
+			reg = <0x82dbc000 0x00001000>;
 		};
 	};
 

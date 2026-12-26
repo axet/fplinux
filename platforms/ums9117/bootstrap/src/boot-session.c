@@ -270,6 +270,60 @@ static int device_data_archive_valid(const unsigned char *archive, size_t bytes)
 	return 0;
 }
 
+int ums9117_boot_session_firmware_image(const unsigned char *archive,
+					size_t archive_bytes,
+					const unsigned char **image,
+					size_t *image_bytes)
+{
+	static const unsigned char firmware_name[] = "firmware.squashfs";
+	size_t offset = 0;
+
+	*image = NULL;
+	*image_bytes = 0;
+	while (archive_bytes - offset >= FPLINUX_NEWC_HEADER_BYTES) {
+		uint32_t fields[13];
+		const unsigned char *name;
+		uint32_t file_bytes;
+		uint32_t name_bytes;
+		unsigned int i;
+
+		if (memcmp(archive + offset, "070701", 6) != 0)
+			return 0;
+		for (i = 0; i < 13; ++i)
+			if (!read_newc_hex32(archive + offset + 6 + i * 8,
+					     &fields[i]))
+				return 0;
+		file_bytes = fields[6];
+		name_bytes = fields[11];
+		offset += FPLINUX_NEWC_HEADER_BYTES;
+		if (name_bytes == 0 || name_bytes > archive_bytes - offset)
+			return 0;
+		name = archive + offset;
+		if (name[name_bytes - 1] != 0)
+			return 0;
+		for (i = 0; i + 1 < name_bytes; ++i)
+			if (name[i] == 0)
+				return 0;
+		offset = (offset + name_bytes + 3U) & ~(size_t)3U;
+		if (offset > archive_bytes || file_bytes > archive_bytes - offset)
+			return 0;
+		if (name_bytes == sizeof(firmware_name) &&
+		    memcmp(name, firmware_name, sizeof(firmware_name)) == 0) {
+			if (*image)
+				return 0;
+			*image = archive + offset;
+			*image_bytes = file_bytes;
+		}
+		if (name_bytes == sizeof("TRAILER!!!") &&
+		    memcmp(name, "TRAILER!!!", sizeof("TRAILER!!!")) == 0)
+			return *image != NULL && file_bytes == 0;
+		offset = (offset + file_bytes + 3U) & ~(size_t)3U;
+		if (offset > archive_bytes)
+			return 0;
+	}
+	return 0;
+}
+
 enum ums9117_bootstrap_device_data_status
 ums9117_boot_session_load_device_data(unsigned char *arena, size_t arena_bytes,
 				      unsigned char **destination,

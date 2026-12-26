@@ -152,7 +152,13 @@ static void load_initramfs(size_t dtb_bytes)
 	uint32_t limit = FPLINUX_BOOT_LAYOUT_DTB_PHYS;
 	unsigned char *device_data;
 	size_t device_data_bytes;
+#ifdef FPLINUX_BOOT_LAYOUT_FIRMWARE_PHYS
+	const unsigned char *firmware_image;
+	size_t firmware_bytes;
 	uint32_t root_end;
+#else
+	uint32_t root_end;
+#endif
 	uint32_t start;
 	uint32_t end;
 
@@ -166,6 +172,35 @@ static void load_initramfs(size_t dtb_bytes)
 		ums9117_boot_fail(11,
 				  ums9117_bootstrap_device_data_error(status));
 
+#ifdef FPLINUX_BOOT_LAYOUT_FIRMWARE_PHYS
+	if (device_data &&
+	    ums9117_boot_session_firmware_image(
+		    device_data, device_data_bytes, &firmware_image,
+		    &firmware_bytes)) {
+		uint32_t firmware = FPLINUX_BOOT_LAYOUT_FIRMWARE_PHYS;
+
+		if (firmware_bytes >
+		    FPLINUX_BOOT_LAYOUT_FIRMWARE_BYTES)
+			ums9117_boot_fail(11, "FIRMWARE SIZE");
+		memmove((void *)(uintptr_t)firmware, firmware_image,
+			firmware_bytes);
+		ums9117_bootstrap_flush_dcache_range(
+			(void *)(uintptr_t)firmware, firmware_bytes);
+	} else {
+		uint32_t absent = 0;
+
+		memcpy((void *)(uintptr_t)FPLINUX_BOOT_LAYOUT_FIRMWARE_PHYS,
+		       &absent, sizeof(absent));
+		ums9117_bootstrap_flush_dcache_range(
+			(void *)(uintptr_t)FPLINUX_BOOT_LAYOUT_FIRMWARE_PHYS,
+			sizeof(absent));
+	}
+	start = arena;
+	end = arena + root_bytes;
+	memcpy((void *)(uintptr_t)start, linux_initramfs_start, root_bytes);
+	ums9117_bootstrap_flush_dcache_range((void *)(uintptr_t)start,
+					     root_bytes);
+#else
 	/* Linux unpacks the initramfs and device data into the same root. */
 	root_end = device_data ? (uint32_t)(uintptr_t)device_data : limit;
 	start = root_end - root_bytes;
@@ -173,6 +208,7 @@ static void load_initramfs(size_t dtb_bytes)
 	memcpy((void *)(uintptr_t)start, linux_initramfs_start, root_bytes);
 	ums9117_bootstrap_flush_dcache_range((void *)(uintptr_t)start,
 					     end - start);
+#endif
 	if (!ums9117_boot_session_set_initrd(
 		    (unsigned char *)(uintptr_t)FPLINUX_BOOT_LAYOUT_DTB_PHYS,
 		    dtb_bytes, start, end))

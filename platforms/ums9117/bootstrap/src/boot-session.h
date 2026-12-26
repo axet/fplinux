@@ -53,6 +53,10 @@ enum ums9117_bootstrap_device_data_status
 ums9117_boot_session_load_device_data(unsigned char *arena, size_t arena_bytes,
 				      unsigned char **destination,
 				      size_t *bytes);
+int ums9117_boot_session_firmware_image(const unsigned char *archive,
+					size_t archive_bytes,
+					const unsigned char **image,
+					size_t *image_bytes);
 int ums9117_boot_session_set_initrd(unsigned char *tree, size_t tree_bytes,
 				    uint32_t start, uint32_t end);
 int ums9117_boot_session_set_features(unsigned char *tree, size_t tree_bytes,

@@ -250,7 +250,7 @@ def test_read_only_emmc_declaration_selects_a_whole_card_and_its_storage_policy(
     }
     assert "emmc" not in config["linux"]["forbidden_dtb_markers"]
     assert "mtd" in config["linux"]["forbidden_dtb_markers"]
-    assert "CONFIG_MTD=y" in config["linux"]["forbidden_config"]
+    assert "CONFIG_UBI=y" in config["linux"]["forbidden_config"]
 
 
 @pytest.mark.parametrize("device", ["/dev/mmcblk1p1", "/dev/sda", "mmcblk1"])

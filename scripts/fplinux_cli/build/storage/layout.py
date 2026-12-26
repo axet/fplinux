@@ -34,6 +34,9 @@ def boot_layout_header(layout: Mapping[str, int]) -> bytes:
         "FRAMEBUFFER_PHYS": layout["framebuffer"],
         "FRAMEBUFFER_BYTES": layout["framebuffer_size"],
     }
+    if "firmware_phys" in layout:
+        fields["FIRMWARE_PHYS"] = layout["firmware_phys"]
+        fields["FIRMWARE_BYTES"] = layout["firmware_size"]
     if "uboot_load" in layout:
         fields.update(
             {

@@ -49,6 +49,10 @@ def _boot_layout(value: object, name: str) -> dict[str, int]:
         "framebuffer",
         "framebuffer_size",
     }
+    if isinstance(value, dict) and (
+        "firmware_phys" in value or "firmware_size" in value
+    ):
+        fields |= {"firmware_phys", "firmware_size"}
     layout = exact_table(value, fields, name)
     normalized = {
         field: integer_value(
@@ -76,6 +80,15 @@ def _boot_layout(value: object, name: str) -> dict[str, int]:
         fail(f"{name} kernel entry or DTB boundary is inconsistent")
     if fdt_end > normalized["framebuffer"] or framebuffer_end != ram_end:
         fail(f"{name} DTB/framebuffer ranges are inconsistent")
+    if "firmware_phys" in normalized:
+        firmware_phys = normalized["firmware_phys"]
+        firmware_size = normalized["firmware_size"]
+        if (
+            firmware_size == 0
+            or not kernel_end <= firmware_phys
+            or firmware_phys + firmware_size > normalized["fdt_load"]
+        ):
+            fail(f"{name} firmware RAM window is inconsistent")
     return normalized
 
 

@@ -1,0 +1,105 @@
+diff --git a/drivers/mtd/devices/phram.c b/drivers/mtd/devices/phram.c
+--- a/drivers/mtd/devices/phram.c
++++ b/drivers/mtd/devices/phram.c
+@@ -31,11 +31,17 @@
+ #include <linux/of_address.h>
+ #include <linux/of.h>
+ #include <linux/security.h>
++#include <linux/mm.h>
++#include <linux/sysfs.h>
+ 
+ struct phram_mtd_list {
+ 	struct mtd_info mtd;
+ 	struct list_head list;
+ 	bool cached;
++	phys_addr_t start;
++	size_t len;
++	bool reclaimable;
++	bool released;
+ };
+ 
+ static LIST_HEAD(phram_list);
+@@ -110,6 +116,40 @@
+ 	iounmap((void __iomem *)addr);
+ }
+ 
++static ssize_t reclaim_store(struct device *dev,
++			     struct device_attribute *attr, const char *buf,
++			     size_t count)
++{
++	struct platform_device *pdev = to_platform_device(dev);
++	struct phram_mtd_list *phram = platform_get_drvdata(pdev);
++	int ret;
++
++	if (!phram || !phram->reclaimable)
++		return -EINVAL;
++	if (phram->released)
++		return -EINVAL;
++	ret = mtd_device_unregister(&phram->mtd);
++	if (ret)
++		return ret;
++	phram_unmap(phram);
++	phram->mtd.priv = NULL;
++	phram->released = true;
++	free_reserved_area(phys_to_virt(phram->start),
++			   phys_to_virt(phram->start + phram->len), 0,
++			   "phram");
++	return count;
++}
++static DEVICE_ATTR_WO(reclaim);
++
++static struct attribute *phram_attrs[] = {
++	&dev_attr_reclaim.attr,
++	NULL,
++};
++
++static const struct attribute_group phram_attr_group = {
++	.attrs = phram_attrs,
++};
++
+ static void unregister_devices(void)
+ {
+ 	struct phram_mtd_list *this, *safe;
+@@ -135,6 +175,10 @@
+ 		goto out0;
+ 
+ 	new->cached = cached;
++	new->start = start;
++	new->len = len;
++	new->reclaimable = np &&
++		of_property_read_bool(np, "fplinux,reclaimable");
+ 
+ 	ret = phram_map(new, start, len);
+ 	if (ret) {
+@@ -164,10 +208,14 @@
+ 		goto out2;
+ 	}
+ 
+-	if (pdev)
++	if (pdev) {
+ 		platform_set_drvdata(pdev, new);
+-	else
++		if (new->reclaimable &&
++		    sysfs_create_group(&pdev->dev.kobj, &phram_attr_group))
++			pr_warn("failed to create reclaim attribute\n");
++	} else {
+ 		list_add_tail(&new->list, &phram_list);
++	}
+ 
+ 	return 0;
+ 
+@@ -393,8 +441,12 @@
+ {
+ 	struct phram_mtd_list *phram = platform_get_drvdata(pdev);
+ 
+-	mtd_device_unregister(&phram->mtd);
+-	phram_unmap(phram);
++	if (phram->reclaimable)
++		sysfs_remove_group(&pdev->dev.kobj, &phram_attr_group);
++	if (!phram->released) {
++		mtd_device_unregister(&phram->mtd);
++		phram_unmap(phram);
++	}
+ 	kfree(phram);
+ }
+ 

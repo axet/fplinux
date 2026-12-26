@@ -186,6 +186,8 @@ _PLATFORM_ORDER = {
         "framebuffer",
         "framebuffer_size",
         "timer_hz",
+        "firmware_phys",
+        "firmware_size",
     ),
     "bootstrap.card_layout": (
         "resident_start",

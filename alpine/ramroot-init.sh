@@ -101,6 +101,14 @@ if [ -f /firmware.squashfs ]; then
 	/bin/busybox mount -t squashfs -o ro,loop /firmware.squashfs /newroot/lib/firmware ||
 		ramroot_fail "cannot mount firmware image"
 	ramroot_log "firmware mounted"
+elif [ -b /dev/mtdblock0 ] &&
+	/bin/busybox dd if=/dev/mtdblock0 bs=4 count=1 2>/dev/null |
+		/bin/busybox grep -q hsqs; then
+	/bin/busybox mkdir -p /newroot/lib/firmware ||
+		ramroot_fail "cannot create firmware mount point"
+	/bin/busybox mount -t squashfs -o ro /dev/mtdblock0 /newroot/lib/firmware ||
+		ramroot_fail "cannot mount firmware RAM image"
+	ramroot_log "firmware mounted from RAM"
 elif [ -d /lib/firmware ]; then
 	/bin/busybox mkdir -p /newroot/lib/firmware ||
 		ramroot_fail "cannot create firmware directory"

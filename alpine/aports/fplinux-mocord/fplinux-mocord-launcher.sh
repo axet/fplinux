@@ -138,7 +138,9 @@ if mount_card && mkdir -p "$logs"; then
 		# file against the source-hash manifest.
 		rm -rf "$data"
 		mkdir -p "$data"
-		if cp -a "$src" "$data/" &&
+		# vfat is mounted with a fixed application uid/gid, so cp -a's
+		# ownership preservation fails with EPERM and rejects staging.
+		if cp -r "$src" "$data/" &&
 		   rm -f "$data/fplinux-mocord/manifest.sha256" &&
 		   mkdir -p "$data/ums9117" &&
 		   cp "$dsp/inoi244-cm4.bin" "$dsp/gsm_dsp.bin" \
@@ -175,6 +177,16 @@ if [ "$staged" = 1 ]; then
 	dir=$data/fplinux-mocord
 	dsp=$data/ums9117
 	sync || :
+	# All modem images are verified on the card.  Drop the firmware
+	# squashfs mount and return its 14 MiB phram window to Linux before the
+	# CP allocates its locked code and memory pools.
+	if grep -q ' /lib/firmware ' /proc/mounts 2>/dev/null &&
+		umount /lib/firmware 2>/dev/null; then
+		for reclaim in /sys/bus/platform/devices/*.firmware-ram/reclaim; do
+			[ -e "$reclaim" ] || continue
+			echo 1 > "$reclaim" 2>/dev/null || :
+		done
+	fi
 else
 	echo "fplinux-mocord: no SD card or staging failed, using $dir" >&2
 fi
@@ -210,24 +222,19 @@ echo 20 > /proc/sys/kernel/hung_task_timeout_secs 2>/dev/null || :
 echo 1 > /proc/sys/kernel/hung_task_all_cpu_backtrace 2>/dev/null || :
 echo 1 > /proc/sys/kernel/softlockup_all_cpu_backtrace 2>/dev/null || :
 
-# Keep stock's hot code/data and user-image pages resident once touched:
-# SD-card or zram major faults took milliseconds and made the GSM DSP assert
-# dspintisr.c:0x24b / 0x1c20/0x1c61 (run-81 still had 454 major faults with
-# code.bin mlocked but CP data and user.bin pageable).  The sibling fix
-# (itel-weaver commit e347682) is MLOCK_ONFAULT over the code/CP-data and
-# user-image ranges, leaving cold pages and the stock memory pools pageable.
-# Run-94 OOM-killed mocord with the earlier full-image pinning/prefault path;
-# the redesigned mocord now maps code/user lazily and marks them ONFAULT.
-# Run-98 showed that ONFAULT alone leaves cold CP code pages evictable until
-# first use; under memory pressure they were then read back from SD in the
-# WTX power-on window and the GSM DSP asserted (dsp assert 0x1c20).  Prefault
-# the 12 MB CP code while the verified page cache is warm (locking each page
-# via ONFAULT) so layer 1 never takes a cold code fault.  Default to the
-# sibling LTE recipe MOCORD_LOCK=core: user.bin and pools stay pageable while
-# CP code/CP data are pinned on fault.  "0" turns locking off, "1" also locks
-# the user image on fault, "all" uses mlockall.
+# Keep stock's hot CP code/data resident once touched: SD-card or zram major
+# faults took milliseconds and made the GSM DSP assert dspintisr.c:0x24b /
+# 0x1c20/0x1c61.  MLOCK_ONFAULT marks the code/CP-data ranges and prefaults
+# the 12 MB CP code while the verified page cache is warm, so layer 1 never
+# takes a cold code fault.  Default to the sibling LTE recipe MOCORD_LOCK=core:
+# user.bin and the stock memory pools stay pageable while CP code/data are
+# pinned on fault.  "0" turns locking/prefault off, "1" also locks the user
+# image on fault, "all" uses mlockall.
 export MOCORD_LOCK=${MOCORD_LOCK:-core}
 export MOCORD_PREFAULT=${MOCORD_PREFAULT:-1}
+if [ -r /mnt/card/fplinux-mocord.prefault_user ]; then
+	export MOCORD_PREFAULT_USER="$(cat /mnt/card/fplinux-mocord.prefault_user)"
+fi
 export MOCORD_RTPROF=${MOCORD_RTPROF:-1}
 # Diagnostic: on each turn that increments ru_majflt, snapshot
 # resident pages with mincore() (100 ms cadence) and log the
@@ -254,6 +261,32 @@ if [ -d /mnt/card/fplinux-mocord-trace ]; then
 fi
 if [ -r /mnt/card/fplinux-mocord.io_dbg ]; then
 	export MOCORD_IO_DBG="$(cat /mnt/card/fplinux-mocord.io_dbg)"
+fi
+if [ -r /mnt/card/fplinux-mocord.iotrap ]; then
+	export MOCORD_IOTRAP="$(cat /mnt/card/fplinux-mocord.iotrap)"
+fi
+# Default DMA mapping: the CP's low 2 MiB window must be VA==PA so
+# WL2/WCDMA/RF writes land in the CP's own view, while the WRX and I2C
+# windows stay anonymous; these are the stable low=wc wrx=anon i2c=anon
+# settings.  Optional card files remain diagnostic overrides.
+export MOCORD_DMA="${MOCORD_DMA:-low=wc wrx=anon i2c=anon}"
+if [ -r /mnt/card/fplinux-mocord.dma ]; then
+	export MOCORD_DMA="$(cat /mnt/card/fplinux-mocord.dma)"
+fi
+if [ -r /mnt/card/fplinux-mocord.lowmap ]; then
+	export MOCORD_LOWMAP="$(cat /mnt/card/fplinux-mocord.lowmap)"
+fi
+if [ -r /mnt/card/fplinux-mocord.skip_hooks ]; then
+	export MOCORD_SKIP_HOOKS="$(cat /mnt/card/fplinux-mocord.skip_hooks)"
+fi
+if [ -r /mnt/card/fplinux-mocord.gptadbg ]; then
+	export MOCORD_GPTADBG="$(cat /mnt/card/fplinux-mocord.gptadbg)"
+fi
+if [ -r /mnt/card/fplinux-mocord.srchdbg ]; then
+	export MOCORD_SRCHDBG="$(cat /mnt/card/fplinux-mocord.srchdbg)"
+fi
+if [ -r /mnt/card/fplinux-mocord.lock ]; then
+	export MOCORD_LOCK="$(cat /mnt/card/fplinux-mocord.lock)"
 fi
 export MOCORD_SAMPLE=2000
 # Keep stock's modem init from resetting the MUSB controller and USB PHY
@@ -282,9 +315,9 @@ if [ "$MOCORD_SIMDBG" != 0 ]; then
 fi
 export MOCORD_SIMTRACE="${MOCORD_SIMTRACE:-0}"
 # Run-66 diagnostic: trace GPTA/Comanche busy-check inputs and GPTA/WCDMA I/O.
-# Enabled for the run-94 diagnostic boot so the boot log captures why the
-# WCDMA GPTA request stays busy and whether lines 113/115 wake.
-export MOCORD_GPTADBG="${MOCORD_GPTADBG:-1}"
+# Off by default: the extra hooks/logging perturb the tight search timing;
+# enable via MOCORD_GPTADBG=1 or the optional SD card file.
+export MOCORD_GPTADBG="${MOCORD_GPTADBG:-0}"
 # The stock AP resource loader reads its 25 MB sres0001 container through the
 # BML hook (bml_read).  The image does not fit in the device-data capsule (that
 # capsule is already at the ~14 MB boot-RAM limit), so keep it on the SD card

@@ -34,7 +34,6 @@ def test_target_defaults_produce_concrete_nand_and_empty_lists() -> None:
     assert omitted["bundle"] == {"packages": []}
     assert omitted["linux"]["patches"] == []
     assert omitted["linux"]["forbidden_config"] == [
-        "CONFIG_MTD=y",
         "CONFIG_UBI=y",
         "CONFIG_SCSI=y",
         "CONFIG_ATA=y",
