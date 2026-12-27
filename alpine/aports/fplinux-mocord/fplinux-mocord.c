@@ -83,6 +83,8 @@
 #include <ucontext.h>
 #include <unistd.h>
 
+#include "fplinux-sms.h"
+
 #define PG 0x1000u
 
 static uint32_t user_len; /* bytes of user.bin mapped at 0x88000200 */
@@ -3563,10 +3565,10 @@ static void cli_send(int i, const void *p, size_t len)
  * thread) and only ever publishes values parsed from the AT task's own answers
  * on the ATC link. Nothing is invented: invalid/absent answers publish -1 and
  * an empty operator name (the driver's unknown defaults). */
-enum { PC_NONE, PC_CSQ, PC_CREG, PC_COPS, PC_CPIN, PC_CFUN };
+enum { PC_NONE, PC_CSQ, PC_CREG, PC_COPS, PC_CPIN, PC_CFUN, PC_CMGL };
 static volatile int prod_active, prod_cmd, prod_done, prod_ok;
 /* Set once the CP answers +CPIN: READY; shared with the search gate. */
-static char prod_line[160], prod_buf[512];
+static char prod_line[160], prod_buf[4096];
 static size_t prod_llen, prod_blen;
 static volatile unsigned prod_csq_rssi;
 static volatile int prod_csq_valid;
@@ -3682,6 +3684,56 @@ static void prod_feed(const uint8_t *p, uint32_t len)
 		if (prod_blen + 1 < sizeof(prod_buf))
 			prod_buf[prod_blen++] = (char)c;
 	}
+}
+
+static char prod_sms_last[4096];
+static size_t prod_sms_last_len;
+
+static void prod_publish_sms(const char *response, size_t length)
+{
+	struct fplinux_sms_inbox inbox;
+	char encoded[4096];
+	size_t encoded_len;
+	char temp[] = "/run/fplinux-sms/.inbox.tmp";
+	const char *path = FPLINUX_SMS_INBOX_PATH;
+	int fd;
+
+	if (!fplinux_sms_parse_cmgl(response, length, &inbox))
+		return;
+	encoded_len = fplinux_sms_inbox_encode(&inbox, encoded,
+					       sizeof(encoded));
+	if (!encoded_len)
+		return;
+	if (encoded_len == prod_sms_last_len &&
+	    !memcmp(encoded, prod_sms_last, encoded_len))
+		return;
+	if (mkdir("/run/fplinux-sms", 0755) && errno != EEXIST)
+		return;
+	chmod("/run/fplinux-sms", 0755);
+	fd = open(temp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	if (fd < 0)
+		return;
+	for (size_t off = 0; off < encoded_len;) {
+		ssize_t n = write(fd, encoded + off, encoded_len - off);
+
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0) {
+			close(fd);
+			unlink(temp);
+			return;
+		}
+		off += (size_t)n;
+	}
+	if (close(fd) || chmod(temp, 0644) || rename(temp, path)) {
+		unlink(temp);
+		return;
+	}
+	chmod(path, 0644);
+	memcpy(prod_sms_last, encoded, encoded_len);
+	prod_sms_last_len = encoded_len;
+	printf("  producer: sms inbox %zu message(s)\n", inbox.count);
+	fflush(stdout);
 }
 
 static uint32_t h_mux_write(uint32_t data, uint32_t len, uint32_t link)
@@ -7592,7 +7644,9 @@ static int prod_send(int cmd, const char *text)
 	at_select_sim(0);
 	((uint32_t (*)(uint32_t, uint32_t, const char *))ATC_RECEIVE)(AT_LINK,
 								      n, buf);
-	for (unsigned i = 0; i < 300 && !prod_done; i++) {
+	for (unsigned i = 0; i < (cmd == PC_CMGL ? 600u : 300u) &&
+			    !prod_done;
+	     i++) {
 		((uint32_t (*)(uint32_t))TX_THREAD_SLEEP)(10);
 		deliver_pending();
 	}
@@ -7658,6 +7712,12 @@ static void producer_entry(uint32_t arg)
 		}
 		fflush(stdout);
 	}
+	/* PDU mode keeps SMS decoding unambiguous; ME storage is the CP's
+	 * 200-entry in-RAM store. Request +CMTI so new arrivals are visible in
+	 * the AT log even while the inbox poll runs. */
+	prod_send(PC_NONE, "AT+CMGF=0");
+	prod_send(PC_NONE, "AT+CPMS=\"ME\",\"ME\",\"ME\"");
+	prod_send(PC_NONE, "AT+CNMI=2,1,0,1,0");
 	for (;;) {
 		int csq_ok = prod_send(PC_CSQ, "AT+CSQ");
 		int csq_valid = prod_csq_valid;
@@ -7720,6 +7780,9 @@ static void producer_entry(uint32_t arg)
 			printf("  producer: operator_name \"%s\"\n", op);
 			strcpy(last_op, op);
 		}
+		if (reg && cpin_ok && cfun_ok &&
+		    prod_send(PC_CMGL, "AT+CMGL=4"))
+			prod_publish_sms(prod_buf, prod_blen);
 		for (int i = 0; i < 500; i++)
 			((uint32_t (*)(uint32_t))TX_THREAD_SLEEP)(10);
 	}

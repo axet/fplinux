@@ -18,6 +18,7 @@ applications = [
   "fplinux-clocks",
   "fplinux-example-apidemo",
   "fplinux-files",
+  "fplinux-messages",
   "fplinux-mre",
   "fplinux-music",
   "fplinux-notes",

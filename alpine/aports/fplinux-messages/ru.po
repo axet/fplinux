@@ -1,0 +1,29 @@
+# Russian translation of fplinux-messages.
+msgid ""
+msgstr ""
+"Project-Id-Version: fplinux-messages\n"
+"Language: ru\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgid "Messages"
+msgstr "Сообщения"
+
+msgid "Message"
+msgstr "Сообщение"
+
+msgid "From"
+msgstr "От"
+
+msgid "Date"
+msgstr "Дата"
+
+msgid "Unknown"
+msgstr "Неизвестно"
+
+msgid "No messages"
+msgstr "Нет сообщений"
+
+msgid "Refresh"
+msgstr "Обновить"

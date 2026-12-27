@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Messages
+Name[ru]=Сообщения
+Exec=/usr/bin/fplinux-messages
+Icon=org.fplinux.messages
+Categories=Network;Telephony;
+X-FPLinux-Mode=integrated

@@ -13,6 +13,8 @@ subpackages="$pkgname-openrc"
 options="!check"
 source="
 	fplinux-mocord.c
+	fplinux-sms.c
+	fplinux-sms.h
 	mocord_at.h
 	mocord_trace.h
 	fplinux-mocord-launcher.sh
@@ -30,7 +32,7 @@ build() {
 	export AR=/usr/lib/llvm22/bin/llvm-ar
 	export RANLIB=/usr/lib/llvm22/bin/llvm-ranlib
 	"$CC" $CPPFLAGS $CFLAGS -std=c11 -Wall -Wextra -Werror -I"$srcdir" \
-		"$srcdir/fplinux-mocord.c" \
+		"$srcdir/fplinux-mocord.c" "$srcdir/fplinux-sms.c" \
 		$LDFLAGS -Wl,--gc-sections -o fplinux-mocord
 }
 
@@ -45,7 +47,9 @@ package() {
 		"$pkgdir/etc/runlevels/default/fplinux-mocord"
 }
 sha512sums="
-f48a799556da4d35971901a4262b0f5955182d39dbcd7db275121504d12fc2ee9fbc267fdcc7c2bc44da1d1a047014a00c91584d741670f483fdfec79a0ab44b  fplinux-mocord.c
+5489e4105ee0ec1ac968fe9b6f363bf9e622944290e802a4f1fcfcf3e216a5f7c3b695c30fcae55adde57b9d52bf70ec81ade50c0b005aa6e7fa90a3086c9cfd  fplinux-mocord.c
+d09d1a15f0248145ef441cc2bfea6a8e99c6ea18a485f7f39e30e14dd3e29f15aadf1f0c737eca285e996448c25232c2f8c4e229a38b09233d21ba17d9ce3303  fplinux-sms.c
+7c6a17dc8609f757f4d6802aa56a1e529a2a21d40c7d17c7ecbc3fd09a3523e61d355e199908f480f3474942f8d8635295c23a7eb26914e53c5f86fc65682d1d  fplinux-sms.h
 d8e433e511d25792a7ac76f8fd8ad242f7a98b3bbdac7f85605df1511f83fc65bd90b46ab49843b08a0906dbeca594cc8980a2a7ac16ea69a01e4b05eca361bc  mocord_at.h
 0e38204d029c2680402e5ddb2ded4176180595033d2af2280cb2862b03d4b447c1ce3ae56e84aa85f168e7da8ce61e1e5268a222bde4209dc2d7d1226d8d7aa7  mocord_trace.h
 b7c16ad414e11aba2e3c5cc0bc31624fe2271fbb0181696f6614f1a150bf523e26217f78350a30b2089d788d3935a08b82306e4e244df32a8a1ace7063d4bc32  fplinux-mocord-launcher.sh

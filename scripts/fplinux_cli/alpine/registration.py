@@ -67,6 +67,10 @@ CLI_SOURCES = (
     "lib/fplinux-shared/fplinux-cli.c",
     "include/fplinux/fplinux-cli.h",
 )
+SMS_SOURCES = (
+    "lib/fplinux-shared/fplinux-sms.c",
+    "include/fplinux/fplinux-sms.h",
+)
 AUDIO_PROTOCOL_SOURCES = (
     "include/fplinux/fplinux-audio-protocol.h",
     "include/fplinux/fplinux-audio-route.h",
@@ -274,6 +278,8 @@ SHARED_APORT_SOURCES = {
         "lib/fplinux-media/fplinux-media-amr-nb.h",
         "include/fplinux/fplinux-media.h",
     ),
+    "fplinux-messages": (*CLI_SOURCES, *SMS_SOURCES),
+    "fplinux-mocord": SMS_SOURCES,
     "fplinux-microsd-root": ("scripts/fplinux_cli/runtime/card-slots.sh",),
     "fplinux-midi": (
         "lib/fplinux-midi/fplinux-midi.c",
@@ -558,6 +564,7 @@ LOCAL_BUILD_DEPENDENCIES: dict[str, tuple[str | AvailableAport, ...]] = {
         "fplinux-mesa-gbm-dev",
     ),
     "fplinux-notes": ("fplinux-ui-dev",),
+    "fplinux-messages": ("fplinux-ui-dev",),
     "fplinux-contacts": ("fplinux-ui-dev", "fplinux-libcontacts-dev"),
     "fplinux-phoneme": (
         "fplinux-ui-dev",
