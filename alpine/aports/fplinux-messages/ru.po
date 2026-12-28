@@ -16,6 +16,21 @@ msgstr "Сообщение"
 msgid "From"
 msgstr "От"
 
+msgid "To"
+msgstr "Кому"
+
+msgid "Number"
+msgstr "Номер"
+
+msgid "Sent"
+msgstr "Отправлено"
+
+msgid "Received"
+msgstr "Получено"
+
+msgid "No text"
+msgstr "Нет текста"
+
 msgid "Date"
 msgstr "Дата"
 
