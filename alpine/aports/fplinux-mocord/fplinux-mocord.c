@@ -3302,6 +3302,7 @@ static uint32_t h_assert(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
 	     (str_ends_with(str(b), "wl1c_srch_inter_rat.c") && c == 0x30f) ||
 	     (str_ends_with(str(b), "threadx_os.c") && c == 0x33c) ||
 	     (str_ends_with(str(b), "resq.c") && c == 0x16bd) ||
+	     (str_ends_with(str(b), "rr_main.c") && c == 0x2407) ||
 	     (str_ends_with(str(b), "hal_srch_iram.c") && c == 0x8b7))) {
 		soft_dsp_assert_n++;
 		printf("   soft assert #%u (%s:%#x): returning without exit\n",
