@@ -6,15 +6,13 @@ pkgdesc="Run the phone's stock MOCOR modem images as a Linux process"
 url="https://github.com/fplinux/fplinux"
 arch="armv7"
 license="GPL-2.0-only"
-depends="fplinux-base"
-makedepends_build="clang22 lld22 llvm22"
-makedepends_host="musl-dev linux-headers"
+depends="fplinux-base fplinux-libsms"
+makedepends_build="clang22 lld22 llvm22 pkgconf"
+makedepends_host="musl-dev linux-headers fplinux-libsms-dev"
 subpackages="$pkgname-openrc"
 options="!check"
 source="
 	fplinux-mocord.c
-	fplinux-sms.c
-	fplinux-sms.h
 	mocord_at.h
 	mocord_trace.h
 	fplinux-mocord-launcher.sh
@@ -33,8 +31,12 @@ build() {
 	export LDFLAGS="$LDFLAGS -no-pie -flto=thin -Wl,--thinlto-jobs=2 -Wl,--icf=safe -Wl,--image-base=0x90000000"
 	export AR=/usr/lib/llvm22/bin/llvm-ar
 	export RANLIB=/usr/lib/llvm22/bin/llvm-ranlib
+	export PKG_CONFIG_SYSROOT_DIR="$CBUILDROOT"
+	export PKG_CONFIG_LIBDIR="$CBUILDROOT/usr/lib/pkgconfig:$CBUILDROOT/usr/share/pkgconfig"
 	"$CC" $CPPFLAGS $CFLAGS -std=c11 -Wall -Wextra -Werror -I"$srcdir" \
-		"$srcdir/fplinux-mocord.c" "$srcdir/fplinux-sms.c" \
+		$(pkg-config --cflags fplinux-sms) \
+		"$srcdir/fplinux-mocord.c" \
+		$(pkg-config --libs fplinux-sms) \
 		$LDFLAGS -Wl,--gc-sections -o fplinux-mocord
 }
 
@@ -53,9 +55,7 @@ package() {
 		"$pkgdir/etc/runlevels/default/fplinux-mocord"
 }
 sha512sums="
-51e9f9c41b4ef4688a1c34ad323064eadd645e572e96f9fb28283a475014c5e1ab79628f5ccd3503322a870ac90702c21effcf3595f9f38f95edde1b2754abdb  fplinux-mocord.c
-fbbb7e15a65078c6bbc6ca39675690c5990f0bf6e68772a7851fce31cc0765fc0479d10e7203845aaed61685b434fb48c0dd109e8d6368aa5dbd8ee6bffb70be  fplinux-sms.c
-8dfdf540a7421b8dd1be9e6d723eea0af164d2fbf42431a83a02f239ee5209776a500b47a8ccd03419947a52ab790ec5af33f59ad68d28704d8fbf0912202ce1  fplinux-sms.h
+aca6e1d5fbdc94e814e6aa110e49a4c528cddda487829b0973ee274645a0b8a2e440f67869f40300acfe142b3383b652d632a42c4bdcdbdf35584ec19ad1803f  fplinux-mocord.c
 f4a030c20fb0110cdd50c54d5b5af43803f1db66ce1ddcab159e03372e921154cc11e5e427c2ff02c03c90ed4eac1b5c4a6c10c48433a2013fd210e0f552ebcb  mocord_at.h
 0e38204d029c2680402e5ddb2ded4176180595033d2af2280cb2862b03d4b447c1ce3ae56e84aa85f168e7da8ce61e1e5268a222bde4209dc2d7d1226d8d7aa7  mocord_trace.h
 9e286d67942ae47794b7226a53c7924c6dbcf06fdc8bc5e790e8bc4b0ff5cad8993dd604977bab0fd198a9c2d1d6b2996321849dfad7fde1178e1e4d1efaf7a5  fplinux-mocord-launcher.sh

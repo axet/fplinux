@@ -253,6 +253,7 @@ SHARED_APORT_SOURCES = {
         *UI_PROFILE_SOURCES,
         "include/fplinux/fplinux-settings-values.h",
     ),
+    "fplinux-libsms": SMS_SOURCES,
     "fplinux-libweston": (
         "include/fplinux/fplinux-pixman-buffer.h",
         "include/fplinux/fplinux-weston-presentation.h",
@@ -278,8 +279,7 @@ SHARED_APORT_SOURCES = {
         "lib/fplinux-media/fplinux-media-amr-nb.h",
         "include/fplinux/fplinux-media.h",
     ),
-    "fplinux-messages": (*CLI_SOURCES, *SMS_SOURCES),
-    "fplinux-mocord": SMS_SOURCES,
+    "fplinux-messages": CLI_SOURCES,
     "fplinux-microsd-root": ("scripts/fplinux_cli/runtime/card-slots.sh",),
     "fplinux-midi": (
         "lib/fplinux-midi/fplinux-midi.c",
@@ -492,6 +492,7 @@ COMMON_PACKAGES = (
     "fplinux-language-ru",
     "fplinux-launcher",
     "fplinux-libcontacts",
+    "fplinux-libsms",
     "fplinux-ncurses",
     "fplinux-contacts",
     "fplinux-openrc",
@@ -564,7 +565,12 @@ LOCAL_BUILD_DEPENDENCIES: dict[str, tuple[str | AvailableAport, ...]] = {
         "fplinux-mesa-gbm-dev",
     ),
     "fplinux-notes": ("fplinux-ui-dev",),
-    "fplinux-messages": ("fplinux-ui-dev",),
+    "fplinux-messages": (
+        "fplinux-ui-dev",
+        "fplinux-libcontacts-dev",
+        "fplinux-libsms-dev",
+    ),
+    "fplinux-mocord": ("fplinux-libsms-dev",),
     "fplinux-contacts": ("fplinux-ui-dev", "fplinux-libcontacts-dev"),
     "fplinux-phoneme": (
         "fplinux-ui-dev",
@@ -612,6 +618,7 @@ SUBPACKAGE_APORTS = {
     "fplinux-glib-static-dev": "fplinux-glib",
     "fplinux-libdrm-dev": "fplinux-libdrm",
     "fplinux-libcontacts-dev": "fplinux-libcontacts",
+    "fplinux-libsms-dev": "fplinux-libsms",
     "fplinux-libtsm-dev": "fplinux-libtsm",
     "fplinux-libweston-dev": "fplinux-libweston",
     "fplinux-libxkbcommon-dev": "fplinux-libxkbcommon",

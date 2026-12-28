@@ -3838,6 +3838,15 @@ static void prod_publish_sms(const char *response, size_t length)
 	memcpy(prod_sms_last, encoded, encoded_len);
 	prod_sms_last_len = encoded_len;
 	printf("  producer: sms inbox %zu message(s)\n", inbox.count);
+	{
+		int stored = fplinux_sms_store_sync(NULL, path);
+
+		if (stored > 0)
+			printf("  producer: sms stored %d new message(s)\n",
+			       stored);
+		else if (stored < 0 && errno != ENOENT)
+			printf("  producer: sms store: %s\n", strerror(errno));
+	}
 	fflush(stdout);
 }
 

@@ -6,16 +6,14 @@ pkgdesc="SMS inbox application for FPLinux"
 url="https://github.com/fplinux/fplinux"
 arch="armv7"
 license="GPL-2.0-only"
-depends="fplinux-ui"
+depends="fplinux-ui fplinux-libcontacts fplinux-libsms"
 makedepends_build="clang23 lld23 pkgconf gettext"
-makedepends_host="musl-dev musl-libintl linux-headers fplinux-ui-dev"
+makedepends_host="musl-dev musl-libintl linux-headers fplinux-ui-dev fplinux-libcontacts-dev fplinux-libsms-dev"
 options="!check"
 source="
 	fplinux-messages.c
 	fplinux-cli.c
 	fplinux-cli.h
-	fplinux-sms.c
-	fplinux-sms.h
 	org.fplinux.messages.desktop
 	ru.po
 "
@@ -30,11 +28,11 @@ build() {
 	export PKG_CONFIG_SYSROOT_DIR="$CBUILDROOT"
 	export PKG_CONFIG_LIBDIR="$CBUILDROOT/usr/lib/pkgconfig:$CBUILDROOT/usr/share/pkgconfig"
 	"$CC" $CPPFLAGS $CFLAGS -std=c11 -Wall -Wextra -Werror \
-		-I"$srcdir" $(pkg-config --cflags fplinux-ui) \
+		-I"$srcdir" \
+		$(pkg-config --cflags fplinux-ui fplinux-sms fplinux-contacts) \
 		"$srcdir/fplinux-messages.c" "$srcdir/fplinux-cli.c" \
-		"$srcdir/fplinux-sms.c" \
-		$(pkg-config --libs fplinux-ui) $LDFLAGS \
-		-Wl,--gc-sections -o fplinux-messages
+		$(pkg-config --libs fplinux-ui fplinux-sms fplinux-contacts) \
+		$LDFLAGS -Wl,--gc-sections -o fplinux-messages
 	msgfmt --check --output-file=ru.mo ru.po
 }
 
@@ -48,11 +46,9 @@ package() {
 }
 
 sha512sums="
-2770027bba3975d60f62959d175fcfd3b3dc536515d68bc995a16e6d8b468995928a85f9c84be8b02e05146e9e61a06965ae1e133c5720d2e8cdd7756dd97b5b  fplinux-messages.c
+6b39e866f9b9686350fdeaad761f086b734db6190b16d4b9048c45dc6082b7a40f7d58f00f994a2cd5909636dee5bf733265f35e096c12d84b53b01ab49b122f  fplinux-messages.c
 60be1ccccf0215ea13bc64fd442a0498e7db203234ce74f92cec502295e8ac703a089438848b9a1850102836855537f561e9bd8313751574a069eb0ec6dcf31a  fplinux-cli.c
 9677a324ea1cbcca154f472c83eb0660badfa11c2b444116f27080bd839dee2ab9ea6ef3b0c495f6074207559b813c843f284786f8b1e3c89023121b5aacb453  fplinux-cli.h
-fbbb7e15a65078c6bbc6ca39675690c5990f0bf6e68772a7851fce31cc0765fc0479d10e7203845aaed61685b434fb48c0dd109e8d6368aa5dbd8ee6bffb70be  fplinux-sms.c
-8dfdf540a7421b8dd1be9e6d723eea0af164d2fbf42431a83a02f239ee5209776a500b47a8ccd03419947a52ab790ec5af33f59ad68d28704d8fbf0912202ce1  fplinux-sms.h
 160a8cf7941eec3b224e023cf77800bd33aa1ddde30c2580fff723a39517402cde0f5aac1f29f8520136c1ca5ce33e1418331814ece970186e9460c81e9c7d9f  org.fplinux.messages.desktop
 e8ea933c37954718d22d12113baa7bde9195f2c2fa1d491a9161acb1f8af6f31c8369c13891cebb9e86599b12ea86b74a315d73e3d885836b07fad36055a7e61  ru.po
 "

@@ -3,12 +3,26 @@
 #include "fplinux-sms.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+
+#define SMS_RECORD_FILE_MAX 65536U
+#define SMS_SERVICE_FILE_MAX 524288U
 
 static const char *const gsm7_default[128] = {
 	"@",  "\xc2\xa3", "$",  "\xc2\xa5", "\xc3\xa8", "\xc3\xa9",
@@ -703,4 +717,1280 @@ bool fplinux_sms_inbox_parse(const char *data, size_t size,
 		inbox->count++;
 	}
 	return header;
+}
+
+/* Shared one-file-per-message storage and service-inbox conversion. */
+
+const char *fplinux_sms_dir(const char *dir)
+{
+	return (dir && dir[0]) ? dir : FPLINUX_SMS_DEFAULT_DIR;
+}
+
+bool fplinux_sms_ensure_dir(const char *dir)
+{
+	struct stat st;
+
+	dir = fplinux_sms_dir(dir);
+	if (mkdir(dir, 0755) == 0)
+		return true;
+	if (errno != EEXIST)
+		return false;
+	return stat(dir, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+void fplinux_sms_record_list_init(struct fplinux_sms_record_list *list)
+{
+	if (!list)
+		return;
+	list->items = NULL;
+	list->count = 0;
+	list->capacity = 0;
+}
+
+void fplinux_sms_record_list_free(struct fplinux_sms_record_list *list)
+{
+	if (!list)
+		return;
+	free(list->items);
+	list->items = NULL;
+	list->count = 0;
+	list->capacity = 0;
+}
+
+static bool record_list_grow(struct fplinux_sms_record_list *list)
+{
+	size_t capacity = list->capacity ? list->capacity * 2 : 16;
+	struct fplinux_sms_record *items =
+		realloc(list->items, capacity * sizeof(*items));
+
+	if (!items)
+		return false;
+	list->items = items;
+	list->capacity = capacity;
+	return true;
+}
+
+static bool record_list_append(struct fplinux_sms_record_list *list,
+			       const struct fplinux_sms_record *record)
+{
+	if (list->count == list->capacity && !record_list_grow(list))
+		return false;
+	list->items[list->count++] = *record;
+	return true;
+}
+
+static void sms_copy_field(char *destination, size_t capacity,
+			   const char *source)
+{
+	size_t length;
+
+	if (!capacity)
+		return;
+	if (!source)
+		source = "";
+	length = strlen(source);
+	if (length >= capacity)
+		length = capacity - 1;
+	memcpy(destination, source, length);
+	destination[length] = '\0';
+}
+
+static const char *record_direction_name(enum fplinux_sms_direction direction)
+{
+	if (direction == FPLINUX_SMS_INBOUND)
+		return "in";
+	if (direction == FPLINUX_SMS_OUTBOUND)
+		return "out";
+	return NULL;
+}
+
+static bool record_parse_direction(const char *text,
+				   enum fplinux_sms_direction *direction)
+{
+	if (!strcmp(text, "in")) {
+		*direction = FPLINUX_SMS_INBOUND;
+		return true;
+	}
+	if (!strcmp(text, "out")) {
+		*direction = FPLINUX_SMS_OUTBOUND;
+		return true;
+	}
+	return false;
+}
+
+static const char *record_state_name(enum fplinux_sms_state state)
+{
+	switch (state) {
+	case FPLINUX_SMS_RECEIVED:
+		return "received";
+	case FPLINUX_SMS_PENDING:
+		return "pending";
+	case FPLINUX_SMS_SENT:
+		return "sent";
+	case FPLINUX_SMS_FAILED:
+		return "failed";
+	}
+	return NULL;
+}
+
+static bool record_parse_state(const char *text, enum fplinux_sms_state *state)
+{
+	if (!strcmp(text, "received")) {
+		*state = FPLINUX_SMS_RECEIVED;
+		return true;
+	}
+	if (!strcmp(text, "pending")) {
+		*state = FPLINUX_SMS_PENDING;
+		return true;
+	}
+	if (!strcmp(text, "sent")) {
+		*state = FPLINUX_SMS_SENT;
+		return true;
+	}
+	if (!strcmp(text, "failed")) {
+		*state = FPLINUX_SMS_FAILED;
+		return true;
+	}
+	return false;
+}
+
+static bool record_id_safe(const char *id)
+{
+	size_t length;
+
+	if (!id || !id[0])
+		return false;
+	length = strlen(id);
+	if (length >= FPLINUX_SMS_ID_BYTES)
+		return false;
+	if (!strcmp(id, ".") || !strcmp(id, ".."))
+		return false;
+	for (const char *p = id; *p; p++) {
+		unsigned char c = (unsigned char)*p;
+
+		if (!((c >= 'a' && c <= 'z') ||
+		      (c >= 'A' && c <= 'Z') ||
+		      (c >= '0' && c <= '9') || c == '-' || c == '_'))
+			return false;
+	}
+	return true;
+}
+
+static uint64_t record_hash_update(uint64_t hash, const void *data,
+				   size_t length)
+{
+	const unsigned char *bytes = data;
+
+	for (size_t i = 0; i < length; i++) {
+		hash ^= bytes[i];
+		hash *= UINT64_C(1099511628211);
+	}
+	return hash;
+}
+
+static uint64_t record_content_hash(const struct fplinux_sms_record *record)
+{
+	const char *direction = record_direction_name(record->direction);
+	uint64_t hash = UINT64_C(14695981039346656037);
+
+	hash = record_hash_update(hash, direction ? direction : "",
+				  direction ? strlen(direction) : 0);
+	hash = record_hash_update(hash, "", 1);
+	hash = record_hash_update(hash, record->address,
+				  strlen(record->address));
+	hash = record_hash_update(hash, "", 1);
+	hash = record_hash_update(hash, record->timestamp,
+				  strlen(record->timestamp));
+	hash = record_hash_update(hash, "", 1);
+	hash = record_hash_update(hash, record->text, strlen(record->text));
+	return hash;
+}
+
+static bool record_timestamp_prefix(const char *timestamp, char *prefix,
+				    size_t size)
+{
+	static const size_t digit_positions[] = {
+		0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18,
+	};
+
+	if (!timestamp || strlen(timestamp) != 19 || size < 16)
+		return false;
+	if (timestamp[4] != '-' || timestamp[7] != '-' ||
+	    timestamp[10] != ' ' || timestamp[13] != ':' ||
+	    timestamp[16] != ':')
+		return false;
+	for (size_t i = 0;
+	     i < sizeof(digit_positions) / sizeof(digit_positions[0]); i++) {
+		if (!isdigit((unsigned char)timestamp[digit_positions[i]]))
+			return false;
+	}
+	snprintf(prefix, size, "%.4s%.2s%.2sT%.2s%.2s%.2s",
+		 timestamp, timestamp + 5, timestamp + 8, timestamp + 11,
+		 timestamp + 14, timestamp + 17);
+	return true;
+}
+
+static void record_assign_service_id(struct fplinux_sms_record *record)
+{
+	char prefix[32];
+	uint64_t hash;
+
+	if (!record_timestamp_prefix(record->timestamp, prefix,
+				     sizeof(prefix)))
+		sms_copy_field(prefix, sizeof(prefix), "00000000T000000");
+	hash = record_content_hash(record);
+	snprintf(record->id, sizeof(record->id), "%s-%016llx", prefix,
+		 (unsigned long long)hash);
+}
+
+static void record_assign_new_id(struct fplinux_sms_record *record)
+{
+	static unsigned long counter;
+	char prefix[32];
+	uint64_t hash;
+	time_t now = time(NULL);
+	struct tm broken_down;
+	unsigned long sequence = ++counter;
+	pid_t pid = getpid();
+
+	if (!record_timestamp_prefix(record->timestamp, prefix,
+				     sizeof(prefix))) {
+		if (localtime_r(&now, &broken_down) &&
+		    strftime(prefix, sizeof(prefix), "%Y%m%dT%H%M%S",
+			     &broken_down)) {
+			/* strftime wrote the timestamp prefix. */
+		} else {
+			snprintf(prefix, sizeof(prefix), "%08llx",
+				 (unsigned long long)now);
+		}
+	}
+	hash = record_content_hash(record);
+	hash = record_hash_update(hash, &now, sizeof(now));
+	hash = record_hash_update(hash, &pid, sizeof(pid));
+	hash = record_hash_update(hash, &sequence, sizeof(sequence));
+	snprintf(record->id, sizeof(record->id), "%s-%016llx", prefix,
+		 (unsigned long long)hash);
+}
+
+static bool record_list_has_id(const struct fplinux_sms_record_list *list,
+			       const char *id)
+{
+	if (!list)
+		return false;
+	for (size_t i = 0; i < list->count; i++) {
+		if (!strcmp(list->items[i].id, id))
+			return true;
+	}
+	return false;
+}
+
+static void record_make_id_unique(struct fplinux_sms_record *record,
+				  const struct fplinux_sms_record_list *first,
+				  const struct fplinux_sms_record_list *second)
+{
+	char base[FPLINUX_SMS_ID_BYTES];
+	unsigned int suffix = 2;
+
+	if (!record->id[0])
+		record_assign_new_id(record);
+	snprintf(base, sizeof(base), "%s", record->id);
+	while (record_list_has_id(first, record->id) ||
+	       record_list_has_id(second, record->id)) {
+		char digits[12];
+		size_t base_length = strlen(base);
+		int written = snprintf(digits, sizeof(digits), "%u", suffix);
+		size_t digits_length = written > 0 ? (size_t)written : 0;
+		size_t keep = base_length;
+
+		if (keep + 1 + digits_length >= sizeof(record->id))
+			keep = sizeof(record->id) - 2 - digits_length;
+		memcpy(record->id, base, keep);
+		record->id[keep] = '-';
+		memcpy(record->id + keep + 1, digits, digits_length);
+		record->id[keep + 1 + digits_length] = '\0';
+		suffix++;
+	}
+}
+
+static bool append_raw(char *out, size_t size, size_t *used,
+		       const char *text, size_t length)
+{
+	if (*used + length >= size)
+		return false;
+	memcpy(out + *used, text, length);
+	*used += length;
+	out[*used] = '\0';
+	return true;
+}
+
+static bool append_printf(char *out, size_t size, size_t *used,
+			  const char *format, ...)
+{
+	va_list arguments;
+	int written;
+
+	if (*used >= size)
+		return false;
+	va_start(arguments, format);
+	written = vsnprintf(out + *used, size - *used, format, arguments);
+	va_end(arguments);
+	if (written < 0 || (size_t)written >= size - *used)
+		return false;
+	*used += (size_t)written;
+	return true;
+}
+
+static bool append_toml_string(char *out, size_t size, size_t *used,
+			       const char *value)
+{
+	if (!append_raw(out, size, used, "\"", 1))
+		return false;
+	for (const unsigned char *p = (const unsigned char *)value; *p; p++) {
+		char escape[8];
+		const char *text;
+		size_t length;
+
+		switch (*p) {
+		case '"':
+			text = "\\\"";
+			length = 2;
+			break;
+		case '\\':
+			text = "\\\\";
+			length = 2;
+			break;
+		case '\b':
+			text = "\\b";
+			length = 2;
+			break;
+		case '\t':
+			text = "\\t";
+			length = 2;
+			break;
+		case '\n':
+			text = "\\n";
+			length = 2;
+			break;
+		case '\f':
+			text = "\\f";
+			length = 2;
+			break;
+		case '\r':
+			text = "\\r";
+			length = 2;
+			break;
+		default:
+			if (*p < 0x20 || *p == 0x7f) {
+				int written = snprintf(escape, sizeof(escape),
+						       "\\u%04x",
+						       (unsigned int)*p);
+
+				text = escape;
+				length = written > 0 ? (size_t)written : 0;
+			} else {
+				escape[0] = (char)*p;
+				text = escape;
+				length = 1;
+			}
+			break;
+		}
+		if (!append_raw(out, size, used, text, length))
+			return false;
+	}
+	return append_raw(out, size, used, "\"", 1);
+}
+
+static bool append_toml_key_string(char *out, size_t size, size_t *used,
+				   const char *key, const char *value)
+{
+	return append_printf(out, size, used, "%s = ", key) &&
+	       append_toml_string(out, size, used, value) &&
+	       append_raw(out, size, used, "\n", 1);
+}
+
+static bool append_toml_key_integer(char *out, size_t size, size_t *used,
+				    const char *key, long long value)
+{
+	return append_printf(out, size, used, "%s = %lld\n", key, value);
+}
+
+static bool append_toml_key_bool(char *out, size_t size, size_t *used,
+				 const char *key, bool value)
+{
+	return append_printf(out, size, used, "%s = %s\n", key,
+			     value ? "true" : "false");
+}
+
+size_t fplinux_sms_record_format(const struct fplinux_sms_record *record,
+				 char *out, size_t out_size)
+{
+	const char *direction;
+	const char *state;
+	size_t used = 0;
+
+	if (!record || !out || !out_size) {
+		errno = EINVAL;
+		return (size_t)-1;
+	}
+	direction = record_direction_name(record->direction);
+	state = record_state_name(record->state);
+	if (!record_id_safe(record->id) || !direction || !state) {
+		errno = EINVAL;
+		return (size_t)-1;
+	}
+	if (!append_toml_key_integer(out, out_size, &used, "version", 1) ||
+	    !append_toml_key_string(out, out_size, &used, "id", record->id) ||
+	    !append_toml_key_string(out, out_size, &used, "direction",
+				    direction) ||
+	    !append_toml_key_string(out, out_size, &used, "address",
+				    record->address) ||
+	    !append_toml_key_string(out, out_size, &used, "timestamp",
+				    record->timestamp) ||
+	    !append_toml_key_string(out, out_size, &used, "text",
+				    record->text) ||
+	    !append_toml_key_bool(out, out_size, &used, "read",
+				  record->read) ||
+	    !append_toml_key_string(out, out_size, &used, "state", state)) {
+		errno = EOVERFLOW;
+		return (size_t)-1;
+	}
+	if (record->cp_status >= 0 &&
+	    !append_toml_key_integer(out, out_size, &used, "cp_status",
+				     record->cp_status)) {
+		errno = EOVERFLOW;
+		return (size_t)-1;
+	}
+	if (record->cp_index > 0 &&
+	    !append_toml_key_integer(out, out_size, &used, "cp_index",
+				     record->cp_index)) {
+		errno = EOVERFLOW;
+		return (size_t)-1;
+	}
+	if (record->deleted &&
+	    !append_toml_key_bool(out, out_size, &used, "deleted", true)) {
+		errno = EOVERFLOW;
+		return (size_t)-1;
+	}
+	return used;
+}
+
+static void skip_hspace(const char **cursor)
+{
+	while (**cursor == ' ' || **cursor == '\t')
+		(*cursor)++;
+}
+
+static bool toml_trailing_ok(const char *cursor)
+{
+	skip_hspace(&cursor);
+	return *cursor == '\0' || *cursor == '#';
+}
+
+static bool encode_utf8_codepoint(char *out, size_t capacity, size_t *used,
+				  unsigned long code)
+{
+	unsigned char bytes[4];
+	size_t count;
+
+	if (code < 0x80) {
+		if (code == 0)
+			return false;
+		bytes[0] = (unsigned char)code;
+		count = 1;
+	} else if (code < 0x800) {
+		bytes[0] = (unsigned char)(0xc0 | (code >> 6));
+		bytes[1] = (unsigned char)(0x80 | (code & 0x3f));
+		count = 2;
+	} else if (code < 0x10000) {
+		if (code >= 0xd800 && code <= 0xdfff)
+			return false;
+		bytes[0] = (unsigned char)(0xe0 | (code >> 12));
+		bytes[1] = (unsigned char)(0x80 | ((code >> 6) & 0x3f));
+		bytes[2] = (unsigned char)(0x80 | (code & 0x3f));
+		count = 3;
+	} else if (code <= 0x10ffff) {
+		bytes[0] = (unsigned char)(0xf0 | (code >> 18));
+		bytes[1] = (unsigned char)(0x80 | ((code >> 12) & 0x3f));
+		bytes[2] = (unsigned char)(0x80 | ((code >> 6) & 0x3f));
+		bytes[3] = (unsigned char)(0x80 | (code & 0x3f));
+		count = 4;
+	} else {
+		return false;
+	}
+	if (*used + count >= capacity)
+		return false;
+	memcpy(out + *used, bytes, count);
+	*used += count;
+	out[*used] = '\0';
+	return true;
+}
+
+static bool parse_toml_string_value(const char **cursor, char *out,
+				    size_t capacity)
+{
+	const char *p = *cursor;
+	size_t used = 0;
+
+	if (*p != '"' || !capacity)
+		return false;
+	p++;
+	out[0] = '\0';
+	while (*p && *p != '"') {
+		unsigned char c = (unsigned char)*p++;
+
+		if (c == '\\') {
+			char escape = *p++;
+
+			if (escape == '"')
+				c = '"';
+			else if (escape == '\\')
+				c = '\\';
+			else if (escape == 'b')
+				c = '\b';
+			else if (escape == 't')
+				c = '\t';
+			else if (escape == 'n')
+				c = '\n';
+			else if (escape == 'f')
+				c = '\f';
+			else if (escape == 'r')
+				c = '\r';
+			else if (escape == 'u' || escape == 'U') {
+				size_t count = escape == 'u' ? 4 : 8;
+				unsigned long code = 0;
+
+				for (size_t i = 0; i < count; i++) {
+					int nibble;
+
+					if (!p[i])
+						return false;
+					nibble = hex_nibble(p[i]);
+					if (nibble < 0)
+						return false;
+					code = (code << 4) |
+					       (unsigned long)nibble;
+				}
+				p += count;
+				if (!encode_utf8_codepoint(out, capacity, &used,
+							   code))
+					return false;
+				continue;
+			} else {
+				return false;
+			}
+		} else if (c < 0x20 && c != '\t') {
+			return false;
+		} else if (c == 0x7f) {
+			return false;
+		}
+		if (used + 1 >= capacity)
+			return false;
+		out[used++] = (char)c;
+		out[used] = '\0';
+	}
+	if (*p != '"')
+		return false;
+	p++;
+	*cursor = p;
+	return true;
+}
+
+static bool parse_toml_integer(const char **cursor, long long *value)
+{
+	const char *p = *cursor;
+	char *end;
+
+	errno = 0;
+	long long parsed = strtoll(p, &end, 10);
+
+	if (end == p || errno == ERANGE)
+		return false;
+	*value = parsed;
+	*cursor = end;
+	return true;
+}
+
+static bool parse_toml_bool(const char **cursor, bool *value)
+{
+	const char *p = *cursor;
+
+	if (!strncmp(p, "true", 4)) {
+		*value = true;
+		p += 4;
+	} else if (!strncmp(p, "false", 5)) {
+		*value = false;
+		p += 5;
+	} else {
+		return false;
+	}
+	*cursor = p;
+	return true;
+}
+
+static bool parse_toml_key(const char **cursor, const char **key,
+			   size_t *key_length)
+{
+	const char *p = *cursor;
+	const char *start = p;
+
+	while ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+	       (*p >= '0' && *p <= '9') || *p == '_' || *p == '-')
+		p++;
+	if (p == start)
+		return false;
+	*key = start;
+	*key_length = (size_t)(p - start);
+	*cursor = p;
+	return true;
+}
+
+static bool key_is(const char *key, size_t length, const char *name)
+{
+	return strlen(name) == length && !memcmp(key, name, length);
+}
+
+enum record_key {
+	KEY_VERSION = 1u << 0,
+	KEY_ID = 1u << 1,
+	KEY_DIRECTION = 1u << 2,
+	KEY_ADDRESS = 1u << 3,
+	KEY_TIMESTAMP = 1u << 4,
+	KEY_TEXT = 1u << 5,
+	KEY_READ = 1u << 6,
+	KEY_STATE = 1u << 7,
+	KEY_CP_STATUS = 1u << 8,
+	KEY_CP_INDEX = 1u << 9,
+	KEY_DELETED = 1u << 10,
+	KEY_REQUIRED = KEY_VERSION | KEY_ID | KEY_DIRECTION | KEY_ADDRESS |
+		       KEY_TIMESTAMP | KEY_TEXT | KEY_READ | KEY_STATE,
+};
+
+static bool record_parse_line(char *line, struct fplinux_sms_record *record,
+			      unsigned int *seen)
+{
+	const char *cursor = line;
+	const char *key;
+	size_t key_length;
+
+	skip_hspace(&cursor);
+	if (!*cursor || *cursor == '#')
+		return true;
+	if (!parse_toml_key(&cursor, &key, &key_length))
+		return false;
+	skip_hspace(&cursor);
+	if (*cursor != '=')
+		return false;
+	cursor++;
+	skip_hspace(&cursor);
+
+	if (key_is(key, key_length, "version")) {
+		long long value;
+
+		if (*seen & KEY_VERSION)
+			return false;
+		if (!parse_toml_integer(&cursor, &value) || value != 1 ||
+		    !toml_trailing_ok(cursor))
+			return false;
+		*seen |= KEY_VERSION;
+	} else if (key_is(key, key_length, "id")) {
+		if (*seen & KEY_ID)
+			return false;
+		if (!parse_toml_string_value(&cursor, record->id,
+					     sizeof(record->id)) ||
+		    !record_id_safe(record->id) || !toml_trailing_ok(cursor))
+			return false;
+		*seen |= KEY_ID;
+	} else if (key_is(key, key_length, "direction")) {
+		char value[16];
+
+		if (*seen & KEY_DIRECTION)
+			return false;
+		if (!parse_toml_string_value(&cursor, value,
+					     sizeof(value)) ||
+		    !record_parse_direction(value, &record->direction) ||
+		    !toml_trailing_ok(cursor))
+			return false;
+		*seen |= KEY_DIRECTION;
+	} else if (key_is(key, key_length, "address")) {
+		if (*seen & KEY_ADDRESS)
+			return false;
+		if (!parse_toml_string_value(&cursor, record->address,
+					     sizeof(record->address)) ||
+		    !toml_trailing_ok(cursor))
+			return false;
+		*seen |= KEY_ADDRESS;
+	} else if (key_is(key, key_length, "timestamp")) {
+		if (*seen & KEY_TIMESTAMP)
+			return false;
+		if (!parse_toml_string_value(&cursor, record->timestamp,
+					     sizeof(record->timestamp)) ||
+		    !toml_trailing_ok(cursor))
+			return false;
+		*seen |= KEY_TIMESTAMP;
+	} else if (key_is(key, key_length, "text")) {
+		if (*seen & KEY_TEXT)
+			return false;
+		if (!parse_toml_string_value(&cursor, record->text,
+					     sizeof(record->text)) ||
+		    !toml_trailing_ok(cursor))
+			return false;
+		*seen |= KEY_TEXT;
+	} else if (key_is(key, key_length, "read")) {
+		if (*seen & KEY_READ)
+			return false;
+		if (!parse_toml_bool(&cursor, &record->read) ||
+		    !toml_trailing_ok(cursor))
+			return false;
+		*seen |= KEY_READ;
+	} else if (key_is(key, key_length, "state")) {
+		char value[16];
+
+		if (*seen & KEY_STATE)
+			return false;
+		if (!parse_toml_string_value(&cursor, value,
+					     sizeof(value)) ||
+		    !record_parse_state(value, &record->state) ||
+		    !toml_trailing_ok(cursor))
+			return false;
+		*seen |= KEY_STATE;
+	} else if (key_is(key, key_length, "cp_status")) {
+		long long value;
+
+		if (*seen & KEY_CP_STATUS)
+			return false;
+		if (!parse_toml_integer(&cursor, &value) || value < -1 ||
+		    value > 4 || !toml_trailing_ok(cursor))
+			return false;
+		record->cp_status = (int)value;
+		*seen |= KEY_CP_STATUS;
+	} else if (key_is(key, key_length, "cp_index")) {
+		long long value;
+
+		if (*seen & KEY_CP_INDEX)
+			return false;
+		if (!parse_toml_integer(&cursor, &value) || value < 0 ||
+		    (unsigned long long)value > UINT_MAX ||
+		    !toml_trailing_ok(cursor))
+			return false;
+		record->cp_index = (unsigned int)value;
+		*seen |= KEY_CP_INDEX;
+	} else if (key_is(key, key_length, "deleted")) {
+		if (*seen & KEY_DELETED)
+			return false;
+		if (!parse_toml_bool(&cursor, &record->deleted) ||
+		    !toml_trailing_ok(cursor))
+			return false;
+		*seen |= KEY_DELETED;
+	} else {
+		/* Unknown keys are ignored for forward compatibility. */
+		return true;
+	}
+	return true;
+}
+
+bool fplinux_sms_record_parse(const char *data, size_t size,
+			      struct fplinux_sms_record *record)
+{
+	char *copy;
+	char *line;
+	unsigned int seen = 0;
+	bool ok = true;
+
+	if (!data || !record) {
+		errno = EINVAL;
+		return false;
+	}
+	memset(record, 0, sizeof(*record));
+	record->cp_status = -1;
+	copy = malloc(size + 1);
+	if (!copy)
+		return false;
+	memcpy(copy, data, size);
+	copy[size] = '\0';
+	line = copy;
+	for (;;) {
+		char *end = strchr(line, '\n');
+		size_t length;
+
+		if (end)
+			*end = '\0';
+		length = strlen(line);
+		if (length && line[length - 1] == '\r')
+			line[length - 1] = '\0';
+		if (!record_parse_line(line, record, &seen)) {
+			ok = false;
+			break;
+		}
+		if (!end)
+			break;
+		line = end + 1;
+	}
+	free(copy);
+	if (!ok)
+		return false;
+	return (seen & KEY_REQUIRED) == KEY_REQUIRED;
+}
+
+static bool read_file_buffer(const char *path, size_t max_size, char **data,
+			     size_t *length)
+{
+	int fd;
+	char *buffer;
+	size_t capacity = 4096;
+	size_t used = 0;
+
+	if (!path || !data || !length) {
+		errno = EINVAL;
+		return false;
+	}
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	if (capacity > max_size + 1)
+		capacity = max_size + 1;
+	buffer = malloc(capacity);
+	if (!buffer) {
+		close(fd);
+		return false;
+	}
+	for (;;) {
+		ssize_t count;
+
+		if (used + 1 >= capacity) {
+			size_t next = capacity * 2;
+			char *grown;
+
+			if (next > max_size + 1)
+				next = max_size + 1;
+			if (next <= capacity) {
+				close(fd);
+				free(buffer);
+				errno = EFBIG;
+				return false;
+			}
+			grown = realloc(buffer, next);
+			if (!grown) {
+				close(fd);
+				free(buffer);
+				return false;
+			}
+			buffer = grown;
+			capacity = next;
+		}
+		count = read(fd, buffer + used, capacity - used - 1);
+		if (count < 0 && errno == EINTR)
+			continue;
+		if (count < 0) {
+			int saved = errno;
+
+			close(fd);
+			free(buffer);
+			errno = saved;
+			return false;
+		}
+		if (!count)
+			break;
+		used += (size_t)count;
+		if (used > max_size) {
+			close(fd);
+			free(buffer);
+			errno = EFBIG;
+			return false;
+		}
+	}
+	close(fd);
+	buffer[used] = '\0';
+	*data = buffer;
+	*length = used;
+	return true;
+}
+
+bool fplinux_sms_record_load_file(const char *path,
+				  struct fplinux_sms_record *record)
+{
+	char *data;
+	size_t length;
+	bool ok;
+
+	if (!path || !record) {
+		errno = EINVAL;
+		return false;
+	}
+	if (!read_file_buffer(path, SMS_RECORD_FILE_MAX, &data, &length))
+		return false;
+	ok = fplinux_sms_record_parse(data, length, record);
+	free(data);
+	return ok;
+}
+
+static bool write_file_atomic(const char *path, const char *data,
+			      size_t length)
+{
+	char temporary[PATH_MAX];
+	int written;
+	int fd;
+	size_t offset = 0;
+
+	written = snprintf(temporary, sizeof(temporary), "%s.%ld.tmp", path,
+			   (long)getpid());
+	if (written < 0 || (size_t)written >= sizeof(temporary)) {
+		errno = ENAMETOOLONG;
+		return false;
+	}
+	fd = open(temporary, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	if (fd < 0)
+		return false;
+	while (offset < length) {
+		ssize_t count = write(fd, data + offset, length - offset);
+
+		if (count < 0 && errno == EINTR)
+			continue;
+		if (count <= 0) {
+			int saved = count < 0 ? errno : EIO;
+
+			close(fd);
+			unlink(temporary);
+			errno = saved;
+			return false;
+		}
+		offset += (size_t)count;
+	}
+	(void)fsync(fd);
+	if (close(fd) != 0) {
+		int saved = errno;
+
+		unlink(temporary);
+		errno = saved;
+		return false;
+	}
+	if (rename(temporary, path) != 0) {
+		int saved = errno;
+
+		unlink(temporary);
+		errno = saved;
+		return false;
+	}
+	return true;
+}
+
+bool fplinux_sms_record_save(const char *dir,
+			     struct fplinux_sms_record *record)
+{
+	char buffer[8192];
+	char path[PATH_MAX];
+	size_t length;
+	int written;
+
+	if (!record) {
+		errno = EINVAL;
+		return false;
+	}
+	dir = fplinux_sms_dir(dir);
+	if (!record->id[0])
+		record_assign_new_id(record);
+	if (!record_id_safe(record->id)) {
+		errno = EINVAL;
+		return false;
+	}
+	if (!fplinux_sms_ensure_dir(dir))
+		return false;
+	length = fplinux_sms_record_format(record, buffer, sizeof(buffer));
+	if (length == (size_t)-1)
+		return false;
+	written = snprintf(path, sizeof(path), "%s/%s.toml", dir, record->id);
+	if (written < 0 || (size_t)written >= sizeof(path)) {
+		errno = ENAMETOOLONG;
+		return false;
+	}
+	return write_file_atomic(path, buffer, length);
+}
+
+bool fplinux_sms_record_delete(const char *dir,
+			       const struct fplinux_sms_record *record)
+{
+	char path[PATH_MAX];
+	int written;
+
+	if (!record || !record_id_safe(record->id)) {
+		errno = EINVAL;
+		return false;
+	}
+	dir = fplinux_sms_dir(dir);
+	written = snprintf(path, sizeof(path), "%s/%s.toml", dir,
+			   record->id);
+	if (written < 0 || (size_t)written >= sizeof(path)) {
+		errno = ENAMETOOLONG;
+		return false;
+	}
+	return unlink(path) == 0 || errno == ENOENT;
+}
+
+static int compare_records(const void *left, const void *right)
+{
+	const struct fplinux_sms_record *a = left;
+	const struct fplinux_sms_record *b = right;
+	int result = strcmp(a->timestamp, b->timestamp);
+
+	if (result != 0)
+		return result;
+	return strcmp(a->id, b->id);
+}
+
+bool fplinux_sms_store_load(const char *dir,
+			    struct fplinux_sms_record_list *list)
+{
+	DIR *directory;
+	struct dirent *entry;
+	char path[PATH_MAX];
+
+	if (!list) {
+		errno = EINVAL;
+		return false;
+	}
+	fplinux_sms_record_list_free(list);
+	fplinux_sms_record_list_init(list);
+	dir = fplinux_sms_dir(dir);
+	directory = opendir(dir);
+	if (!directory) {
+		if (errno == ENOENT)
+			return true;
+		return false;
+	}
+	while ((entry = readdir(directory)) != NULL) {
+		const char *name = entry->d_name;
+		size_t name_length = strlen(name);
+		struct fplinux_sms_record record;
+		int written;
+
+		if (name[0] == '.')
+			continue;
+		if (name_length <= 5 ||
+		    strcasecmp(name + name_length - 5, ".toml") != 0)
+			continue;
+		if (strstr(name, ".sync-conflict-"))
+			continue;
+		written = snprintf(path, sizeof(path), "%s/%s", dir, name);
+		if (written < 0 || (size_t)written >= sizeof(path))
+			continue;
+		if (!fplinux_sms_record_load_file(path, &record))
+			continue;
+		if (record_list_has_id(list, record.id))
+			continue;
+		if (!record_list_append(list, &record))
+			continue;
+	}
+	closedir(directory);
+	if (list->count > 1)
+		qsort(list->items, list->count, sizeof(list->items[0]),
+		      compare_records);
+	return true;
+}
+
+static void service_record_fields(int status,
+				  enum fplinux_sms_direction *direction,
+				  enum fplinux_sms_state *state, bool *read)
+{
+	if (status == 2) {
+		*direction = FPLINUX_SMS_OUTBOUND;
+		*state = FPLINUX_SMS_PENDING;
+		*read = true;
+	} else if (status == 3) {
+		*direction = FPLINUX_SMS_OUTBOUND;
+		*state = FPLINUX_SMS_SENT;
+		*read = true;
+	} else {
+		*direction = FPLINUX_SMS_INBOUND;
+		*state = FPLINUX_SMS_RECEIVED;
+		*read = status != 0;
+	}
+}
+
+bool fplinux_sms_service_load(const char *path,
+			      struct fplinux_sms_record_list *list)
+{
+	struct fplinux_sms_inbox *inbox = NULL;
+	char *data = NULL;
+	size_t length = 0;
+	bool ok;
+
+	if (!list) {
+		errno = EINVAL;
+		return false;
+	}
+	fplinux_sms_record_list_free(list);
+	fplinux_sms_record_list_init(list);
+	if (!path || !path[0])
+		path = FPLINUX_SMS_SERVICE_PATH;
+	if (!read_file_buffer(path, SMS_SERVICE_FILE_MAX, &data, &length)) {
+		if (errno == ENOENT)
+			return true;
+		return false;
+	}
+	inbox = calloc(1, sizeof(*inbox));
+	if (!inbox) {
+		free(data);
+		return false;
+	}
+	ok = fplinux_sms_inbox_parse(data, length, inbox);
+	free(data);
+	if (!ok) {
+		free(inbox);
+		return false;
+	}
+	for (size_t i = 0; i < inbox->count; i++) {
+		const struct fplinux_sms_message *message =
+			&inbox->messages[i];
+		struct fplinux_sms_record record;
+
+		memset(&record, 0, sizeof(record));
+		sms_copy_field(record.address, sizeof(record.address),
+			       message->address);
+		sms_copy_field(record.timestamp, sizeof(record.timestamp),
+			       message->timestamp);
+		sms_copy_field(record.text, sizeof(record.text),
+			       message->text);
+		service_record_fields(message->status, &record.direction,
+				      &record.state, &record.read);
+		record.cp_status = message->status;
+		record.cp_index = message->index;
+		record.deleted = false;
+		record_assign_service_id(&record);
+		record_make_id_unique(&record, list, NULL);
+		if (!record_list_append(list, &record)) {
+			fplinux_sms_record_list_free(list);
+			free(inbox);
+			return false;
+		}
+	}
+	free(inbox);
+	return true;
+}
+
+static bool record_same_content(const struct fplinux_sms_record *a,
+				const struct fplinux_sms_record *b)
+{
+	return a->direction == b->direction &&
+	       !strcmp(a->address, b->address) &&
+	       !strcmp(a->timestamp, b->timestamp) &&
+	       !strcmp(a->text, b->text);
+}
+
+static bool match_used_record(const struct fplinux_sms_record_list *list,
+			      bool *used,
+			      const struct fplinux_sms_record *record)
+{
+	for (size_t i = 0; i < list->count; i++) {
+		if (used[i] || !record_same_content(&list->items[i], record))
+			continue;
+		used[i] = true;
+		return true;
+	}
+	return false;
+}
+
+bool fplinux_sms_load_merged(const char *dir, const char *service_path,
+			     struct fplinux_sms_record_list *list)
+{
+	struct fplinux_sms_record_list store;
+	struct fplinux_sms_record_list service;
+	bool *used = NULL;
+	bool ok = false;
+	int saved_errno = 0;
+
+	if (!list) {
+		errno = EINVAL;
+		return false;
+	}
+	fplinux_sms_record_list_free(list);
+	fplinux_sms_record_list_init(list);
+	fplinux_sms_record_list_init(&store);
+	fplinux_sms_record_list_init(&service);
+	if (!fplinux_sms_store_load(dir, &store))
+		goto done;
+	if (!fplinux_sms_service_load(service_path, &service))
+		goto done;
+	used = calloc(store.count ? store.count : 1, sizeof(*used));
+	if (!used)
+		goto done;
+	for (size_t i = 0; i < store.count; i++) {
+		if (store.items[i].deleted)
+			continue;
+		if (!record_list_append(list, &store.items[i]))
+			goto done;
+	}
+	for (size_t i = 0; i < service.count; i++) {
+		struct fplinux_sms_record record = service.items[i];
+
+		if (match_used_record(&store, used, &record))
+			continue;
+		record_make_id_unique(&record, &store, list);
+		if (!record_list_append(list, &record))
+			goto done;
+	}
+	if (list->count > 1)
+		qsort(list->items, list->count, sizeof(list->items[0]),
+		      compare_records);
+	ok = true;
+done:
+	saved_errno = errno;
+	free(used);
+	fplinux_sms_record_list_free(&store);
+	fplinux_sms_record_list_free(&service);
+	if (!ok) {
+		fplinux_sms_record_list_free(list);
+		fplinux_sms_record_list_init(list);
+	}
+	errno = saved_errno;
+	return ok;
+}
+
+int fplinux_sms_store_sync(const char *dir, const char *service_path)
+{
+	struct fplinux_sms_record_list store;
+	struct fplinux_sms_record_list service;
+	struct fplinux_sms_record_list added;
+	bool *used = NULL;
+	int imported = 0;
+	int result = -1;
+	int saved_errno = 0;
+
+	fplinux_sms_record_list_init(&store);
+	fplinux_sms_record_list_init(&service);
+	fplinux_sms_record_list_init(&added);
+	if (!fplinux_sms_store_load(dir, &store))
+		goto done;
+	if (!fplinux_sms_service_load(service_path, &service))
+		goto done;
+	if (!service.count) {
+		result = 0;
+		goto done;
+	}
+	if (!fplinux_sms_ensure_dir(dir))
+		goto done;
+	used = calloc(store.count ? store.count : 1, sizeof(*used));
+	if (!used)
+		goto done;
+	for (size_t i = 0; i < service.count; i++) {
+		const struct fplinux_sms_record *source = &service.items[i];
+		struct fplinux_sms_record record;
+
+		if (match_used_record(&store, used, source))
+			continue;
+		record = *source;
+		record_make_id_unique(&record, &store, &added);
+		if (!fplinux_sms_record_save(dir, &record))
+			goto done;
+		if (!record_list_append(&added, &record))
+			goto done;
+		imported++;
+	}
+	result = imported;
+done:
+	saved_errno = errno;
+	free(used);
+	fplinux_sms_record_list_free(&store);
+	fplinux_sms_record_list_free(&service);
+	fplinux_sms_record_list_free(&added);
+	errno = saved_errno;
+	return result;
 }

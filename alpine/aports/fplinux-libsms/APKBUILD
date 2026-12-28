@@ -1,0 +1,44 @@
+# Maintainer: FPLinux contributors <fplinux@example.invalid>
+pkgname=fplinux-libsms
+pkgver=1
+pkgrel=0
+pkgdesc="SMS PDU, service inbox and shared message storage library for FPLinux"
+url="https://github.com/fplinux/fplinux"
+arch="armv7"
+license="GPL-2.0-only"
+makedepends_build="clang22 lld22"
+makedepends_host="musl-dev linux-headers gcc"
+subpackages="$pkgname-dev"
+options="!check"
+source="
+	fplinux-sms.c
+	fplinux-sms.h
+	fplinux-sms.pc
+	fplinux-sms.map
+"
+builddir="$srcdir"
+
+build() {
+	"$CC" $CPPFLAGS $CFLAGS -Os -std=c11 -Wall -Wextra -Werror -fPIC \
+		-shared fplinux-sms.c $LDFLAGS \
+		-Wl,--version-script=fplinux-sms.map \
+		-Wl,-soname,libfplinux-sms.so.1 \
+		-o libfplinux-sms.so.1
+}
+
+package() {
+	install -Dm755 libfplinux-sms.so.1 \
+		"$pkgdir/usr/lib/libfplinux-sms.so.1"
+	ln -s libfplinux-sms.so.1 "$pkgdir/usr/lib/libfplinux-sms.so"
+	install -Dm644 fplinux-sms.h \
+		"$pkgdir/usr/include/fplinux/fplinux-sms.h"
+	install -Dm644 fplinux-sms.pc \
+		"$pkgdir/usr/lib/pkgconfig/fplinux-sms.pc"
+}
+
+sha512sums="
+369c9eb52eb9e459fafdcf52f8eb5d76bb5e6736d871c9b2112dad7121ae5bedf889d6d5d76b3a93b454fa7da85cdac6471e7e9737fe4a8349dd0867732228e2  fplinux-sms.c
+6a5ed84c63b173b64aadc1c4d0aeaf85c9e1ef3526dc53c039cc90068e42a398d8f08d101e1b430bd2a37dea084f48eda1f3b810caa1daa2b9fc78a528169aa2  fplinux-sms.h
+a66af8353aa4f4f9b37a9a1bc878588517eb09c694b1d1d09d418661f3b0dbb1ec68de5d49e30ba40edfe38e5fcd1f6676b12e1fded71dd4cb456b970f8557a6  fplinux-sms.pc
+eb6375f57c5b3a4818b9b96b53c1b2e7753ea95ba8928b4368328eae983c3fc6ed8fd5533120fe9d48bfae50c46fcc7a3417b738c7578694ee6078315f4ce6ef  fplinux-sms.map
+"

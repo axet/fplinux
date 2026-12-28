@@ -1,0 +1,9 @@
+prefix=/usr
+libdir=${prefix}/lib
+includedir=${prefix}/include
+
+Name: fplinux-sms
+Description: FPLinux SMS PDU, service inbox and shared message storage library
+Version: 1
+Libs: -L${libdir} -lfplinux-sms
+Cflags: -I${includedir}/fplinux

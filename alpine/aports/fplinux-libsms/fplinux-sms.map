@@ -1,0 +1,23 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+{
+global:
+	fplinux_sms_parse_cmgl;
+	fplinux_sms_decode_pdu;
+	fplinux_sms_inbox_encode;
+	fplinux_sms_inbox_parse;
+	fplinux_sms_dir;
+	fplinux_sms_ensure_dir;
+	fplinux_sms_record_list_init;
+	fplinux_sms_record_list_free;
+	fplinux_sms_record_parse;
+	fplinux_sms_record_format;
+	fplinux_sms_record_load_file;
+	fplinux_sms_record_save;
+	fplinux_sms_record_delete;
+	fplinux_sms_store_load;
+	fplinux_sms_service_load;
+	fplinux_sms_load_merged;
+	fplinux_sms_store_sync;
+local:
+	*;
+};
