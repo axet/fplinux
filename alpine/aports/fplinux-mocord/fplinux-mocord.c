@@ -12570,12 +12570,14 @@ static void run(char *cmd)
  * from SD and the DSP asserted.  Default MOCORD_PREFAULT=1 therefore touches
  * all CP code right after locking while its verified page cache is warm, so
  * every CP code page is resident and unevictable before the CP starts.
- * MOCORD_LOCK=core (launcher default, sibling LTE recipe) leaves user.bin
- * pageable: run-94 OOM-killed mocord when the whole image and ~17 MB of
- * unevictable pages coexisted on the 47 MB guest.  Our own image/libraries
- * are locked per VMA so the fault/signal handler never faults while the CP
- * runs.  MOCORD_LOCK=0 turns this off; "all" uses mlockall; "1" also pins the
- * user image on fault.
+ * MOCORD_LOCK=code is the INOI default: only CP code is prefaulted/locked;
+ * CP data, user.bin and pools stay pageable.  "core" also locks CP data on
+ * fault, "pin" locks only the pin file, "0" turns everything off, "all"
+ * uses mlockall, and "1" also pins the user image on fault.  Run-94
+ * OOM-killed mocord when the whole image and ~17 MB of unevictable pages
+ * coexisted on the 47 MB guest.  Our own image/libraries are locked per VMA
+ * in the non-pin modes so the fault/signal handler never faults while the
+ * CP runs.
  */
 static void lock_memory(void)
 {
@@ -12585,6 +12587,15 @@ static void lock_memory(void)
 	if (e && !strcmp(e, "0")) {
 		printf("lockmem: off (MOCORD_LOCK=0), MemAvailable %ld kB\n",
 		       before);
+		return;
+	}
+	if (e && !strcmp(e, "pin")) {
+		printf("lockmem: pinfile only (MOCORD_LOCK=pin), MemAvailable %ld kB\n",
+		       before);
+		pin_pages_file();
+		printf("lockmem: MemAvailable %ld -> %ld kB\n", before,
+		       mem_available_kb());
+		mem_summary("lockmem");
 		return;
 	}
 	if (e && !strcmp(e, "all")) {
@@ -12665,7 +12676,9 @@ static void lock_memory(void)
 			       (size_t)(code_map_len ? code_map_len :
 						      DATA_LO - CODE_VA),
 			       mem_available_kb());
-		if (syscall(SYS_mlock2, DATA_LO, DATA_HI - DATA_LO,
+		if (e && !strcmp(e, "code"))
+			printf("CP data not locked (MOCORD_LOCK=code)\n");
+		else if (syscall(SYS_mlock2, DATA_LO, DATA_HI - DATA_LO,
 			    1 /* MLOCK_ONFAULT */))
 			printf("mlock2 CP data %#x..%#x: %s\n", DATA_LO,
 			       DATA_HI, strerror(errno));
@@ -12673,8 +12686,8 @@ static void lock_memory(void)
 			printf("CP data %#x..%#x locked on fault (MemAvailable %ld kB)\n",
 			       DATA_LO, DATA_HI, mem_available_kb());
 
-		if (e && !strcmp(e, "core"))
-			printf("user image not locked (MOCORD_LOCK=core)\n");
+		if (e && (!strcmp(e, "core") || !strcmp(e, "code")))
+			printf("user image not locked (MOCORD_LOCK=%s)\n", e);
 		else if (user_len) {
 			if (syscall(SYS_mlock2, 0x88000000u, user_map_len,
 				    1 /* MLOCK_ONFAULT */))

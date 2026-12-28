@@ -21,21 +21,6 @@ fi
 # stock modem image starts, so a startup problem does not cut the console.
 sleep 120
 
-# Free the render/audio/OBEX/desktop services before stock's memory pools start
-# growing: run-41 died in kswapd0 with only ~8 MB available.  These services
-# are not needed while stock's CP initialises and stay stopped (run-42 stopped
-# them by hand).  Run-80 also stops the idle input/jack/brightness/bluetooth/
-# dbus stack: each service adds supervise-daemon + kmsg reader processes and
-# periodic wakeups, which compete with the modem on this single-core
-# PREEMPT_NONE kernel.  The launcher starts the graph session again once the
-# real modem values are published (see below).
-for svc in fplinux-session fplinux-audiod fplinux-obexd \
-	fplinux-input fplinux-brightness fplinux-jack bluetooth dbus; do
-	if [ -x "/etc/init.d/$svc" ]; then
-		rc-service "$svc" stop >/dev/null 2>&1 || :
-	fi
-done
-
 # Preload the GSM DSP image into the shared RAM; stock CP startup powers the
 # DSP and starts it itself. The load only copies bytes (it does not ring the
 # mailbox or release the DSP). The attribute lives on the platform device
@@ -230,22 +215,28 @@ echo 1 > /proc/sys/kernel/softlockup_all_cpu_backtrace 2>/dev/null || :
 
 # Keep stock's hot CP code/data resident once touched: SD-card or zram major
 # faults took milliseconds and made the GSM DSP assert dspintisr.c:0x24b /
-# 0x1c20/0x1c61.  MLOCK_ONFAULT marks the code/CP-data ranges and prefaults
-# the 12 MB CP code while the verified page cache is warm, so layer 1 never
-# takes a cold code fault.  Default to the sibling LTE recipe MOCORD_LOCK=core:
-# user.bin and the stock memory pools stay pageable while CP code/data are
-# pinned on fault.  "0" turns locking/prefault off, "1" also locks the user
-# image on fault, "all" uses mlockall.
-export MOCORD_LOCK=${MOCORD_LOCK:-core}
+# 0x1c20/0x1c61.  MLOCK_ONFAULT marks the CP code and prefaults the 12 MB CP
+# code while the verified page cache is warm, so layer 1 never takes a cold
+# code fault.  Default INOI recipe is MOCORD_LOCK=code: CP code plus the small
+# boot hotpage pinfile; CP data, user.bin and the stock memory pools stay
+# pageable.  "core" also pins CP data on fault, "1" also locks the user image
+# on fault, "pin" locks only the pin file, "0" turns locking/prefault off,
+# "all" uses mlockall.
+export MOCORD_LOCK=${MOCORD_LOCK:-code}
 export MOCORD_PREFAULT=${MOCORD_PREFAULT:-1}
+# Prefault the user image before the CP starts (almost free: the image is
+# already in page cache from verification, so this only warms page tables and
+# avoids user-image major faults during DSP startup).  Card file overrides.
+export MOCORD_PREFAULT_USER="${MOCORD_PREFAULT_USER:-1}"
 if [ -r /mnt/card/fplinux-mocord.prefault_user ]; then
 	export MOCORD_PREFAULT_USER="$(cat /mnt/card/fplinux-mocord.prefault_user)"
 fi
 export MOCORD_RTPROF=${MOCORD_RTPROF:-1}
-# Diagnostic: on each turn that increments ru_majflt, snapshot
-# resident pages with mincore() (100 ms cadence) and log the
-# pages/ranges that became resident, to locate major faults.
-export MOCORD_FAULTPROF=${MOCORD_FAULTPROF:-1}
+# Diagnostic (opt-in): on each turn that increments ru_majflt, snapshot
+# resident pages with mincore() (100 ms cadence) and log the pages/ranges that
+# became resident.  The 72 MB scan costs several ms on this single-core phone,
+# so keep it off by default.
+export MOCORD_FAULTPROF=${MOCORD_FAULTPROF:-0}
 # Run-80: the sibling's SCHED_FIFO 50 fixed DSP deadline asserts on its
 # PREEMPT_RT kernel (docs/lte.md, handoff.md); INOI had forced this to 0.
 # The stock GSM DSP expects its frame every 4.6 ms and run-79 still showed
@@ -590,14 +581,11 @@ else
 fi
 modem_pid=$!
 
-# Bring the graph session back only after the CP has camped and the sysfs
-# producer has real serving values, so weston/launcher memory and CPU do not
-# perturb CP startup on this single-core phone (run 147 kept the session up
-# during CP init and stalled the search after the DSP assert).  The session
-# poller (fplinux-session) forwards these attributes to the launcher's
-# ACTIVE.modem, which renders the signal bars and operator name.  Fall back to
-# starting the session after 120 s so the lock screen still appears if the
-# modem never registers.
+# The graph session stays running during CP startup (no stop/restart of
+# fplinux-session).  The session poller forwards the modem attributes to the
+# launcher's ACTIVE.modem, which renders signal bars and operator name once the
+# sysfs producer has real serving values.  Only recover the UI services here if
+# one actually died.
 ui_waiter_pid=
 ui_waiter() {
 	i=0
@@ -635,7 +623,8 @@ ui_waiter() {
 		ui_waiter
 	fi
 	for svc in fplinux-input fplinux-brightness fplinux-session; do
-		if [ -x "/etc/init.d/$svc" ]; then
+		if [ -x "/etc/init.d/$svc" ] &&
+		   ! rc-service "$svc" status >/dev/null 2>&1; then
 			rc-service "$svc" start >> /tmp/mocord-ui.log 2>&1 || :
 		fi
 	done
