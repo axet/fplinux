@@ -20,6 +20,10 @@ struct fplinux_sms_message {
 	char address[FPLINUX_SMS_ADDRESS_BYTES];
 	char timestamp[FPLINUX_SMS_TIMESTAMP_BYTES];
 	char text[FPLINUX_SMS_TEXT_BYTES];
+	bool concatenated;
+	unsigned int concat_ref;
+	unsigned int concat_parts;
+	unsigned int concat_part;
 };
 
 struct fplinux_sms_inbox {
@@ -35,7 +39,11 @@ struct fplinux_sms_inbox {
 bool fplinux_sms_parse_cmgl(const char *response, size_t length,
 			    struct fplinux_sms_inbox *inbox);
 
-/* Decode one SMS-DELIVER PDU hex string into message. */
+/*
+ * Decode one SMS-DELIVER or SMS-SUBMIT PDU hex string into message.
+ * Concatenation UDH IEs 0x00/0x08 fill concatenated/concat_ref/concat_parts/
+ * concat_part; concatenated is true only for a multipart PDU.
+ */
 bool fplinux_sms_decode_pdu(const char *pdu, unsigned int index, int status,
 			    struct fplinux_sms_message *message);
 

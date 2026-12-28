@@ -349,6 +349,54 @@ static bool decode_data8(const uint8_t *data, size_t length, char *out,
 	return true;
 }
 
+static bool decode_udh(const uint8_t *ud, size_t ud_avail,
+		       struct fplinux_sms_message *message)
+{
+	size_t udhl = ud[0];
+	size_t pos = 1;
+	size_t end = 1 + udhl;
+
+	if (end > ud_avail)
+		return false;
+	while (pos < end) {
+		unsigned int iei;
+		unsigned int len;
+
+		if (pos + 2 > end)
+			return false;
+		iei = ud[pos++];
+		len = ud[pos++];
+		if (pos + len > end)
+			return false;
+		if (iei == 0x00 && len == 3) {
+			unsigned int ref = ud[pos];
+			unsigned int total = ud[pos + 1];
+			unsigned int seq = ud[pos + 2];
+
+			if (total > 1 && seq >= 1 && seq <= total) {
+				message->concatenated = true;
+				message->concat_ref = ref;
+				message->concat_parts = total;
+				message->concat_part = seq;
+			}
+		} else if (iei == 0x08 && len == 4) {
+			unsigned int ref = (unsigned int)ud[pos] << 8 |
+					   ud[pos + 1];
+			unsigned int total = ud[pos + 2];
+			unsigned int seq = ud[pos + 3];
+
+			if (total > 1 && seq >= 1 && seq <= total) {
+				message->concatenated = true;
+				message->concat_ref = ref;
+				message->concat_parts = total;
+				message->concat_part = seq;
+			}
+		}
+		pos += len;
+	}
+	return true;
+}
+
 bool fplinux_sms_decode_pdu(const char *pdu, unsigned int index, int status,
 			    struct fplinux_sms_message *message)
 {
@@ -437,7 +485,8 @@ bool fplinux_sms_decode_pdu(const char *pdu, unsigned int index, int status,
 	if (alphabet == 3)
 		alphabet = 0;
 	if (udh) {
-		if (!ud_avail || !ud[0] || (size_t)ud[0] + 1 > ud_avail)
+		if (!ud_avail || !ud[0] || (size_t)ud[0] + 1 > ud_avail ||
+		    !decode_udh(ud, ud_avail, message))
 			return false;
 	}
 	if (alphabet == 0) {
@@ -481,6 +530,32 @@ static const char *skip_spaces(const char *text)
 	return text;
 }
 
+static void inbox_append_message(struct fplinux_sms_inbox *inbox,
+				 const struct fplinux_sms_message *message)
+{
+	size_t slot;
+
+	if (inbox->count >= FPLINUX_SMS_MAX_MESSAGES)
+		memmove(&inbox->messages[0], &inbox->messages[1],
+			(FPLINUX_SMS_MAX_MESSAGES - 1) *
+				sizeof(inbox->messages[0]));
+	slot = inbox->count < FPLINUX_SMS_MAX_MESSAGES ? inbox->count :
+						 FPLINUX_SMS_MAX_MESSAGES - 1;
+	inbox->messages[slot] = *message;
+	if (inbox->count < FPLINUX_SMS_MAX_MESSAGES)
+		inbox->count++;
+}
+
+static bool concat_same_group(const struct fplinux_sms_message *a,
+			      const struct fplinux_sms_message *b)
+{
+	return a->concatenated && b->concatenated &&
+	       a->concat_parts > 1 &&
+	       a->concat_parts == b->concat_parts &&
+	       a->concat_ref == b->concat_ref &&
+	       !strcmp(a->address, b->address);
+}
+
 bool fplinux_sms_parse_cmgl(const char *response, size_t length,
 			    struct fplinux_sms_inbox *inbox)
 {
@@ -491,6 +566,10 @@ bool fplinux_sms_parse_cmgl(const char *response, size_t length,
 	bool have_header = false;
 	unsigned int index = 0;
 	int status = 0;
+	struct fplinux_sms_message *entries = NULL;
+	size_t entry_count = 0;
+	size_t entry_capacity = 0;
+	bool *entry_used = NULL;
 
 	if (!response || !inbox)
 		return false;
@@ -529,20 +608,106 @@ bool fplinux_sms_parse_cmgl(const char *response, size_t length,
 			continue;
 		have_header = false;
 		text = skip_spaces(text);
-		if (inbox->count >= FPLINUX_SMS_MAX_MESSAGES)
-			memmove(&inbox->messages[0], &inbox->messages[1],
-				(FPLINUX_SMS_MAX_MESSAGES - 1) *
-					sizeof(inbox->messages[0]));
-		if (fplinux_sms_decode_pdu(
-			    text, index, status,
-			    &inbox->messages[inbox->count <
-					     FPLINUX_SMS_MAX_MESSAGES ?
-					     inbox->count :
-					     FPLINUX_SMS_MAX_MESSAGES - 1]))
-			inbox->count = inbox->count < FPLINUX_SMS_MAX_MESSAGES ?
-					       inbox->count + 1 :
-					       FPLINUX_SMS_MAX_MESSAGES;
+		struct fplinux_sms_message message;
+
+		if (!fplinux_sms_decode_pdu(text, index, status, &message))
+			continue;
+		if (entry_count == entry_capacity) {
+			size_t capacity = entry_capacity ? entry_capacity * 2 : 16;
+			struct fplinux_sms_message *grown =
+				realloc(entries, capacity * sizeof(*entries));
+
+			if (!grown) {
+				free(entries);
+				return false;
+			}
+			entries = grown;
+			entry_capacity = capacity;
+		}
+		entries[entry_count++] = message;
 	}
+	if (entry_count) {
+		entry_used = calloc(entry_count, sizeof(*entry_used));
+		if (!entry_used) {
+			free(entries);
+			return false;
+		}
+	}
+	for (size_t i = 0; i < entry_count; i++) {
+		const struct fplinux_sms_message *message = &entries[i];
+
+		if (entry_used[i])
+			continue;
+		if (!concat_same_group(message, message) ||
+		    message->concat_parts > 255) {
+			entry_used[i] = true;
+			inbox_append_message(inbox, message);
+			continue;
+		}
+		size_t seq_index[256];
+		bool complete = true;
+		char merged[FPLINUX_SMS_TEXT_BYTES];
+		size_t merged_len = 0;
+
+		for (size_t k = 0; k < 256; k++)
+			seq_index[k] = SIZE_MAX;
+		for (size_t j = 0; j < entry_count; j++) {
+			if (entry_used[j] ||
+			    !concat_same_group(message, &entries[j]) ||
+			    entries[j].concat_part < 1 ||
+			    entries[j].concat_part > message->concat_parts)
+				continue;
+			size_t slot = entries[j].concat_part - 1u;
+
+			if (seq_index[slot] == SIZE_MAX)
+				seq_index[slot] = j;
+		}
+		for (size_t part = 0; part < message->concat_parts; part++) {
+			if (seq_index[part] == SIZE_MAX) {
+				complete = false;
+				break;
+			}
+			size_t len = strlen(entries[seq_index[part]].text);
+
+			if (merged_len + len >= sizeof(merged)) {
+				complete = false;
+				break;
+			}
+			memcpy(merged + merged_len,
+			       entries[seq_index[part]].text, len);
+			merged_len += len;
+		}
+		if (!complete) {
+			entry_used[i] = true;
+			inbox_append_message(inbox, message);
+			continue;
+		}
+		merged[merged_len] = '\0';
+		struct fplinux_sms_message combined =
+			entries[seq_index[0]];
+		combined.concatenated = true;
+		combined.concat_part = 0;
+		memcpy(combined.text, merged, merged_len + 1);
+		for (size_t part = 0; part < message->concat_parts; part++) {
+			const struct fplinux_sms_message *part_message =
+				&entries[seq_index[part]];
+
+			if (!combined.timestamp[0] &&
+			    part_message->timestamp[0])
+				snprintf(combined.timestamp,
+					 sizeof(combined.timestamp), "%s",
+					 part_message->timestamp);
+			if (part_message->status == 0)
+				combined.status = 0;
+		}
+		inbox_append_message(inbox, &combined);
+		for (size_t j = 0; j < entry_count; j++)
+			if (!entry_used[j] &&
+			    concat_same_group(message, &entries[j]))
+				entry_used[j] = true;
+	}
+	free(entry_used);
+	free(entries);
 	return ok && !error;
 }
 
