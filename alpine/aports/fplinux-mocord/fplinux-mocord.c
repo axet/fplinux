@@ -3300,7 +3300,9 @@ static uint32_t h_assert(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
 	    ((str_ends_with(str(b), "dspintisr.c") && c == 0x24b) ||
 	     (str_ends_with(str(b), "systeminfo.c") && c == 0xb90) ||
 	     (str_ends_with(str(b), "wl1c_srch_inter_rat.c") && c == 0x30f) ||
-	     (str_ends_with(str(b), "threadx_os.c") && c == 0x33c))) {
+	     (str_ends_with(str(b), "threadx_os.c") && c == 0x33c) ||
+	     (str_ends_with(str(b), "resq.c") && c == 0x16bd) ||
+	     (str_ends_with(str(b), "hal_srch_iram.c") && c == 0x8b7))) {
 		soft_dsp_assert_n++;
 		printf("   soft assert #%u (%s:%#x): returning without exit\n",
 		       soft_dsp_assert_n, str(b), c);
@@ -3862,7 +3864,7 @@ static uint32_t h_mux_write(uint32_t data, uint32_t len, uint32_t link)
 	}
 	line[k] = 0;
 	printf("  AT< link %u: %s\n", link, line);
-	if (strstr(line, "+CMTI:"))
+	if (strstr(line, "+CMTI:") || strstr(line, "+CMT:"))
 		prod_sms_dirty = 1;
 	/* answers (link 1) go to the client that asked; unsolicited lines
 	 * (link 0: RING, ^CEND, +CMTI ...) and answers nobody waits for go to all;
@@ -7468,6 +7470,35 @@ static uint32_t h_sms_mewrite(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
 		       n, a, b, c, d, hook_lr_at_depth());
 	return call_thumb_orig(0x81180770u, (void *)h_sms_mewrite, a, b, c, d);
 }
+/* Network-delivered SMS paths in the CP's MNM SMS dispatcher call
+ * 0x8117fc54 (write one slot through the registered NV callback) and
+ * 0x8117e93a (update the slot status table).  Log those calls so a live
+ * MT-SMS receipt is visible independently of the AT inquiry path. */
+static unsigned sms_nvwrite_n, sms_status_n;
+static uint32_t h_sms_nvwrite(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
+{
+	unsigned n = sms_nvwrite_n++;
+	uint32_t r;
+
+	if (n < 128)
+		printf("  sms-nvwrite#%u sim=%#x slot=%#x rec=%#x d=%#x lr=%#x\n",
+		       n, a, b, c, d, hook_lr_at_depth());
+	r = call_thumb_orig(0x8117FC54u, (void *)h_sms_nvwrite, a, b, c, d);
+	if (n < 128) {
+		printf("  sms-nvwrite#%u -> %#x\n", n, r);
+		fflush(stdout);
+	}
+	return r;
+}
+static uint32_t h_sms_status(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
+{
+	unsigned n = sms_status_n++;
+
+	if (n < 128)
+		printf("  sms-status#%u slot=%#x status=%#x c=%#x d=%#x lr=%#x\n",
+		       n, a, b, c, d, hook_lr_at_depth());
+	return call_thumb_orig(0x8117E93Au, (void *)h_sms_status, a, b, c, d);
+}
 
 static unsigned wslp_n;
 static uint32_t h_wslp_main(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
@@ -7488,9 +7519,17 @@ static uint32_t h_wslp_main(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
 		}
 		after_init = 1;
 	}
-	printf("  wslp-main#%u enter t=%u a=%#x b=%#x lr=%#x in_hook=%d virq=%d\n",
-	       n, t, a, b, hook_lr_at_depth(), in_hook, virq_off);
-	fflush(stdout);
+	/* Routine idle WSLP calls are frequent; log only the early ones and
+	 * the post-120 s original path.  Every printf/fflush from this hook
+	 * runs with the DSP interrupt held; a slow SD writeback once stalled
+	 * here for 283 ms and immediately tripped dspintisr.c:0x24b. */
+	int quiet = n >= 8 && t < 120000u;
+
+	if (!quiet) {
+		printf("  wslp-main#%u enter t=%u a=%#x b=%#x lr=%#x in_hook=%d virq=%d\n",
+		       n, t, a, b, hook_lr_at_depth(), in_hook, virq_off);
+		fflush(stdout);
+	}
 	/* Optional card override: keep skipping the early idle WSLP calls but
 	 * allow the original sleep path after after_ms (e.g. once camped).
 	 * Without it, preserve the run-140 late-WSLP skip. */
@@ -7499,15 +7538,20 @@ static uint32_t h_wslp_main(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
 	else
 		skip = (t > 20000u);
 	if (skip) {
-		printf("  wslp-main#%u skip t=%u (avoid post-sleep guest freeze)\n",
-		       n, t);
-		fflush(stdout);
+		if (!quiet) {
+			printf("  wslp-main#%u skip t=%u (avoid post-sleep guest freeze)\n",
+			       n, t);
+			fflush(stdout);
+		}
 		return 0;
 	}
 	r = call_thumb_orig(0x80BF86C2u, (void *)h_wslp_main, a, b, c, d);
-	printf("  wslp-main#%u exit t=%u r=%#x in_hook=%d virq=%d\n",
-	       n, rtp ? (unsigned)(rtp_now() / 1000) : 0, r, in_hook, virq_off);
-	fflush(stdout);
+	if (!quiet) {
+		printf("  wslp-main#%u exit t=%u r=%#x in_hook=%d virq=%d\n",
+		       n, rtp ? (unsigned)(rtp_now() / 1000) : 0, r, in_hook,
+		       virq_off);
+		fflush(stdout);
+	}
 	return r;
 }
 
@@ -8231,12 +8275,13 @@ static void remap_io_pointers(void)
 		fflush(stdout);
 	}
 }
-/* MOCORD_LOCK_STACKS=1: pin every stock thread's stack before the protocol
- * starts.  With the 12 MB CP code pinned, stock's pools live in zram; the
+/* Optional MOCORD_LOCK_STACKS=1: pin every stock thread's stack before the
+ * protocol starts.  With the CP code pinned, stock's pools live in zram; the
  * registration burst woke many tasks at once and faulted ~30 stack pages in
  * 60 ms, draining the GSM DSP's frame queue (dsp assert 0x1c20) and stopping
- * line 69 for the rest of the boot.  Pin the ~2 MB of stack pages before
- * power-on so that burst cannot fault. */
+ * line 69 for the rest of the boot.  Opt-in only: default runs with no stack
+ * pinning and no pin files stayed alive through live MT-SMS reception, while
+ * the pin-file/stacklock recipe tripped DSP asserts at 60-83 s. */
 static int lock_stacks_done;
 static void lock_thread_stacks(void)
 {
@@ -8277,12 +8322,13 @@ static void lock_thread_stacks(void)
 	fflush(stdout);
 }
 
-/* Optional MOCORD_PIN_FILE: lines of "LO HI" hex ranges (pages) to fault in
- * and mlock before the protocol power-on.  Used to pin the small pool/user
- * working set that otherwise major-faults in zram during registration. */
-static void pin_pages_file(void)
+/* Optional pin files: lines of "LO HI" hex ranges (pages) to fault in and
+ * mlock/munlock.  MOCORD_PIN_FILE pins the small boot working set before the
+ * protocol power-on; MOCORD_PIN_STEADY_FILE replaces it once the modem has
+ * camped, so the post-registration pool/user working set no longer
+ * major-faults from zram/SD during network procedures. */
+static unsigned pin_list_action(const char *p, int unlock)
 {
-	const char *p = getenv("MOCORD_PIN_FILE");
 	FILE *f;
 	char line[128];
 	unsigned nr = 0, nfail = 0;
@@ -8290,11 +8336,11 @@ static void pin_pages_file(void)
 	long before;
 
 	if (!p || !*p)
-		return;
+		return 0;
 	f = fopen(p, "r");
 	if (!f) {
 		printf("  pinfile: open %s: %s\n", p, strerror(errno));
-		return;
+		return 0;
 	}
 	before = mem_available_kb();
 	while (fgets(line, sizeof(line), f)) {
@@ -8314,7 +8360,8 @@ static void pin_pages_file(void)
 			nfail++;
 			continue;
 		}
-		if (mlock((void *)(uintptr_t)lo, hi - lo))
+		if ((unlock ? munlock : mlock)((void *)(uintptr_t)lo,
+					       hi - lo))
 			nfail++;
 		else {
 			nr++;
@@ -8322,9 +8369,33 @@ static void pin_pages_file(void)
 		}
 	}
 	fclose(f);
-	printf("  pinfile: locked %u ranges, %zu kB (%u failed), MemAvailable %ld -> %ld kB\n",
-	       nr, kb, nfail, before, mem_available_kb());
+	printf("  pinfile: %s %u ranges, %zu kB (%u failed), MemAvailable %ld -> %ld kB (%s)\n",
+	       unlock ? "unlocked" : "locked", nr, kb, nfail, before,
+	       mem_available_kb(), p);
 	fflush(stdout);
+	return nr;
+}
+
+static void pin_pages_file(void)
+{
+	pin_list_action(getenv("MOCORD_PIN_FILE"), 0);
+}
+
+static int pin_steady_done;
+static void pin_switch_to_steady(void)
+{
+	const char *boot = getenv("MOCORD_PIN_FILE");
+	const char *steady = getenv("MOCORD_PIN_STEADY_FILE");
+
+	if (pin_steady_done || !steady || !*steady)
+		return;
+	pin_steady_done = 1;
+	if (boot && *boot)
+		pin_list_action(boot, 1);
+	/* Boot pin ranges may overlap stock thread stacks; lock those again. */
+	lock_stacks_done = 0;
+	lock_thread_stacks();
+	pin_list_action(steady, 0);
 }
 
 static void later_entry(uint32_t arg)
@@ -8828,6 +8899,8 @@ static void producer_entry(uint32_t arg)
 			prod_send(PC_NONE, "AT+CGSMS=0");
 			sms_configured = 1;
 		}
+		if (reg)
+			pin_switch_to_steady();
 		if (reg && csq_ok && csq_valid) {
 			long v = ((long)rssi - 2) * 5 / 28;
 
@@ -10109,6 +10182,8 @@ static const struct {
 	{ "wslp_main", h_wslp_main, 0 },
 	{ "sms_save", h_sms_save, 0 },
 	{ "sms_mewrite", h_sms_mewrite, 0 },
+	{ "sms_nvwrite", h_sms_nvwrite, 0 },
+	{ "sms_status", h_sms_status, 0 },
 	{ "wslp_8296", h_wslp_8296, 0 },
 	{ "wslp_83ca", h_wslp_83ca, 0 },
 	{ "wslp_8628", h_wslp_8628, 0 },

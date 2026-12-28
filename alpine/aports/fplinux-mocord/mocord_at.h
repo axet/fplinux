@@ -86,13 +86,14 @@ static inline int at_result(const char *t)
 	return 0;
 }
 
-/* the SMS text prompt, "> " as the entire current incomplete line */
+/* the SMS text prompt, "> " as an entire line (usually with CR/LF around it) */
 static inline int at_is_prompt(const char *t)
 {
 	const char *p = t;
 
 	while (*p) {
 		const char *start;
+		size_t len;
 
 		while (*p == '\r' || *p == '\n')
 			p++;
@@ -101,8 +102,8 @@ static inline int at_is_prompt(const char *t)
 		start = p;
 		while (*p && *p != '\r' && *p != '\n')
 			p++;
-		if (!*p && (size_t)(p - start) == 2 && start[0] == '>' &&
-		    start[1] == ' ')
+		len = (size_t)(p - start);
+		if (len == 2 && start[0] == '>' && start[1] == ' ')
 			return 1;
 	}
 	return 0;
@@ -146,6 +147,7 @@ static int at_route_answer(struct at_route *r, const void *p, size_t len)
 	const char *s = (const char *)p;
 	int to = r->owner;
 	int got_result = 0;
+	int got_prompt = 0;
 
 	if (to == AT_FREE)
 		return AT_FREE;
@@ -153,9 +155,15 @@ static int at_route_answer(struct at_route *r, const void *p, size_t len)
 		char c = s[i];
 
 		if (c == '\r' || c == '\n') {
-			if (r->tlen > 0 &&
-			    at_result_line(r->tail, r->tlen, r->trunc))
-				got_result = 1;
+			if (r->tlen > 0) {
+				if (at_result_line(r->tail, r->tlen,
+						   r->trunc))
+					got_result = 1;
+				else if (!r->trunc && r->tlen == 2 &&
+					 r->tail[0] == '>' &&
+					 r->tail[1] == ' ')
+					got_prompt = 1;
+			}
 			at_route_reset_line(r);
 		} else if (r->tlen + 1 < sizeof(r->tail)) {
 			r->tail[r->tlen++] = c;
@@ -168,8 +176,9 @@ static int at_route_answer(struct at_route *r, const void *p, size_t len)
 		r->owner = AT_FREE;
 		r->prompt = 0;
 		at_route_reset_line(r);
-	} else if (!r->trunc && r->tlen == 2 && r->tail[0] == '>' &&
-		   r->tail[1] == ' ') {
+	} else if (got_prompt ||
+		   (!r->trunc && r->tlen == 2 && r->tail[0] == '>' &&
+		    r->tail[1] == ' ')) {
 		r->prompt = 1;
 	}
 	return to;

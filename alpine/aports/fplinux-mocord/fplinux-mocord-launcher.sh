@@ -303,6 +303,11 @@ if [ -r /mnt/card/fplinux-mocord.lockstacks ]; then
 fi
 if [ -r /mnt/card/fplinux-mocord.pin ]; then
 	export MOCORD_PIN_FILE=/mnt/card/fplinux-mocord.pin
+else
+	export MOCORD_PIN_FILE="${MOCORD_PIN_FILE:-/usr/libexec/fplinux/fplinux-mocord-hotpages.txt}"
+fi
+if [ -r /mnt/card/fplinux-mocord.pin.steady ]; then
+	export MOCORD_PIN_STEADY_FILE=/mnt/card/fplinux-mocord.pin.steady
 fi
 if [ -r /mnt/card/fplinux-mocord.aliases ]; then
 	export MOCORD_IO_ALIASES="$(cat /mnt/card/fplinux-mocord.aliases)"
@@ -358,9 +363,21 @@ extra_args_file=/mnt/card/fplinux-mocord.extra
 # small state files in tmpfs.  Persistent SD diagnostics are emitted by the
 # low-priority mocord child (MOCORD_SD_LOG) and never block this RT path or
 # the FIFO watchdog; the stock output is not sent through printk.
+logfifo=
+log_reader_pid=
 if [ -d "$logs" ]; then
 	log="$logs/console.log"
 	: > "$log"
+	# Feed console.log through a FIFO so cp's printf/fflush (often inside
+	# a hook with the DSP interrupt held) never blocks on SD writeback.
+	logfifo=/tmp/fplinux-mocord-console.fifo
+	rm -f "$logfifo"
+	if mkfifo "$logfifo"; then
+		cat "$logfifo" >> "$log" &
+		log_reader_pid=$!
+	else
+		logfifo=
+	fi
 else
 	log=/dev/ttyGS0
 fi
@@ -501,6 +518,8 @@ set -- "$@" \
 	hook:0x80c925e2:flag_set \
 	hook:0x81180a2c:sms_save \
 	hook:0x81180770:sms_mewrite \
+	hook:0x8117fc54:sms_nvwrite \
+	hook:0x8117e93a:sms_status \
 	hook:0x80a39da4:nv_api_read \
 	hook:0x80a39db4:nv_api_write \
 	hook:0x80a39dc4:nv_api_delete \
@@ -564,7 +583,11 @@ fi
 set -- "$@" \
 	serve:4750 \
 	txrun:0
-"$@" >> "$log" 2>&1 &
+if [ -n "$logfifo" ]; then
+	"$@" > "$logfifo" 2>&1 &
+else
+	"$@" >> "$log" 2>&1 &
+fi
 modem_pid=$!
 
 # Bring the graph session back only after the CP has camped and the sysfs
@@ -636,6 +659,13 @@ cleanup() {
 	if [ -n "${modem_pid:-}" ]; then
 		kill "$modem_pid" 2>/dev/null || :
 		wait "$modem_pid" 2>/dev/null || :
+	fi
+	if [ -n "${log_reader_pid:-}" ]; then
+		kill "$log_reader_pid" 2>/dev/null || :
+		wait "$log_reader_pid" 2>/dev/null || :
+	fi
+	if [ -n "${logfifo:-}" ]; then
+		rm -f "$logfifo" 2>/dev/null || :
 	fi
 }
 trap cleanup EXIT
