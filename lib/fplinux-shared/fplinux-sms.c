@@ -355,9 +355,16 @@ bool fplinux_sms_decode_pdu(const char *pdu, unsigned int index, int status,
 	if (pos >= length)
 		return false;
 	unsigned int first = bytes[pos++];
+	unsigned int mti = first & 3;
+	bool submit = mti == 1; /* SMS-SUBMIT: stored sent/unsent message */
 
-	if ((first & 3) != 0) /* only SMS-DELIVER */
+	if (!submit && mti != 0) /* otherwise SMS-DELIVER only */
 		return false;
+	if (submit) {
+		if (pos >= length)
+			return false;
+		pos++; /* TP-MR */
+	}
 	if (!decode_address(bytes, length, &pos, message->address,
 			    sizeof(message->address)))
 		return false;
@@ -365,23 +372,39 @@ bool fplinux_sms_decode_pdu(const char *pdu, unsigned int index, int status,
 		return false;
 	pos++; /* TP-PID */
 	unsigned int dcs = bytes[pos++];
-	if (pos + 7 > length)
-		return false;
-	bool valid = true;
-	unsigned int year = swapped_digits(bytes[pos], &valid);
-	unsigned int month = swapped_digits(bytes[pos + 1], &valid);
-	unsigned int day = swapped_digits(bytes[pos + 2], &valid);
-	unsigned int hour = swapped_digits(bytes[pos + 3], &valid);
-	unsigned int minute = swapped_digits(bytes[pos + 4], &valid);
-	unsigned int second = swapped_digits(bytes[pos + 5], &valid);
+	if (submit) {
+		/* SMS-SUBMIT has no SCTS; skip TP-VP when present and leave
+		 * the timestamp empty rather than inventing one. */
+		unsigned int vpf = (first >> 3) & 3;
 
-	pos += 7;
-	if (!valid || month < 1 || month > 12 || day < 1 || day > 31 ||
-	    hour > 23 || minute > 59 || second > 59)
-		return false;
-	snprintf(message->timestamp, sizeof(message->timestamp),
-		 "20%02u-%02u-%02u %02u:%02u:%02u", year, month, day, hour,
-		 minute, second);
+		if (vpf == 3) {
+			if (pos + 7 > length)
+				return false;
+			pos += 7;
+		} else if (vpf) {
+			if (pos + 1 > length)
+				return false;
+			pos++;
+		}
+	} else {
+		if (pos + 7 > length)
+			return false;
+		bool valid = true;
+		unsigned int year = swapped_digits(bytes[pos], &valid);
+		unsigned int month = swapped_digits(bytes[pos + 1], &valid);
+		unsigned int day = swapped_digits(bytes[pos + 2], &valid);
+		unsigned int hour = swapped_digits(bytes[pos + 3], &valid);
+		unsigned int minute = swapped_digits(bytes[pos + 4], &valid);
+		unsigned int second = swapped_digits(bytes[pos + 5], &valid);
+
+		pos += 7;
+		if (!valid || month < 1 || month > 12 || day < 1 ||
+		    day > 31 || hour > 23 || minute > 59 || second > 59)
+			return false;
+		snprintf(message->timestamp, sizeof(message->timestamp),
+			 "20%02u-%02u-%02u %02u:%02u:%02u", year, month, day,
+			 hour, minute, second);
+	}
 	if (pos >= length)
 		return false;
 	unsigned int udl = bytes[pos++];
@@ -492,11 +515,19 @@ bool fplinux_sms_parse_cmgl(const char *response, size_t length,
 			continue;
 		have_header = false;
 		text = skip_spaces(text);
-		if (inbox->count < FPLINUX_SMS_MAX_MESSAGES &&
-		    fplinux_sms_decode_pdu(
+		if (inbox->count >= FPLINUX_SMS_MAX_MESSAGES)
+			memmove(&inbox->messages[0], &inbox->messages[1],
+				(FPLINUX_SMS_MAX_MESSAGES - 1) *
+					sizeof(inbox->messages[0]));
+		if (fplinux_sms_decode_pdu(
 			    text, index, status,
-			    &inbox->messages[inbox->count]))
-			inbox->count++;
+			    &inbox->messages[inbox->count <
+					     FPLINUX_SMS_MAX_MESSAGES ?
+					     inbox->count :
+					     FPLINUX_SMS_MAX_MESSAGES - 1]))
+			inbox->count = inbox->count < FPLINUX_SMS_MAX_MESSAGES ?
+					       inbox->count + 1 :
+					       FPLINUX_SMS_MAX_MESSAGES;
 	}
 	return ok && !error;
 }

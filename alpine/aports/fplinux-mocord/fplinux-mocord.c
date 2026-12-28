@@ -92,6 +92,16 @@ static uint32_t user_len; /* bytes of user.bin mapped at 0x88000200 */
 #define RW_VA 0x81730000u
 #define DATA_LO 0x8158F000u
 #define DATA_HI 0x81E9A000u
+#define IO_ALIAS_E002 0x4C000000u
+#define IO_ALIAS_E001 0x4C010000u
+#define IO_ALIAS_E00F 0x4C020000u
+#define IO_ALIAS_E040 0x50006000u
+#define IO_ALIAS_E074 0x4C050000u
+#define IO_ALIAS_E071 0x4C060000u
+#define IO_ALIAS_E076 0x4C070000u
+#define IO_ALIAS_E075 0x4C080000u
+#define IO_ALIAS_E059 0x4C090000u
+#define IO_ALIAS_E05E 0x4C0A0000u
 #define IRAM_ALIAS \
 	0x8F000000u /* stock's code for on-chip RAM 0..0x2000 (ARM Linux
 				 * cannot map the first two pages): jumps there are
@@ -931,6 +941,7 @@ static struct {
 static struct rusage rtp_ru; /* at the start of the running thread's turn */
 static uint64_t rtp_cpu0; /* process CPU time then (us) */
 static unsigned long rtp_emu0, rtp_printf0, rtp_sigs, rtp_sigs0;
+static uint64_t rtp_emu_us0;
 
 static uint64_t rtp_cpu(void)
 {
@@ -1127,9 +1138,17 @@ static uint64_t printf_us, usleep_us, rtp_printf_us0, rtp_usleep_us0;
 static unsigned long printf_n;
 
 #define EMU_N 512
+#define EMU_A_N 1024
+#define EMU_P_N 2048
 static struct {
 	uint32_t pc, n;
 } emu_tab[EMU_N];
+static struct {
+	uint32_t addr, n;
+} emu_addr[EMU_A_N];
+static struct {
+	uint32_t pc, addr, n;
+} emu_pair[EMU_P_N];
 static uint64_t emu_us;
 static unsigned long emu_n, unaligned_io;
 
@@ -1141,6 +1160,32 @@ static void emu_count(uint32_t pc)
 		if (emu_tab[h].pc == pc || !emu_tab[h].pc) {
 			emu_tab[h].pc = pc;
 			emu_tab[h].n++;
+			return;
+		}
+}
+
+static void emu_addr_count(uint32_t page)
+{
+	uint32_t h = ((page >> 12) * 2654435761u) >> 22;
+
+	for (unsigned k = 0; k < EMU_A_N; k++, h = (h + 1) % EMU_A_N)
+		if (emu_addr[h].addr == page || !emu_addr[h].addr) {
+			emu_addr[h].addr = page;
+			emu_addr[h].n++;
+			return;
+		}
+}
+
+static void emu_pair_count(uint32_t pc, uint32_t page)
+{
+	uint32_t h = (((pc >> 1) ^ (page >> 12)) * 2654435761u) >> 21;
+
+	for (unsigned k = 0; k < EMU_P_N; k++, h = (h + 1) % EMU_P_N)
+		if ((emu_pair[h].pc == pc && emu_pair[h].addr == page) ||
+		    !emu_pair[h].pc) {
+			emu_pair[h].pc = pc;
+			emu_pair[h].addr = page;
+			emu_pair[h].n++;
 			return;
 		}
 }
@@ -1766,8 +1811,13 @@ static void access_reg(mcontext_t *mc, int load, int size, int sign, int rt,
 			*reg(mc, rt) = 0;
 		return;
 	}
-	if (rtp)
-		emu_count((uint32_t)mc->arm_pc & ~1u);
+	if (rtp) {
+		uint32_t pc = (uint32_t)mc->arm_pc & ~1u;
+
+		emu_count(pc);
+		emu_addr_count(a & ~(PG - 1));
+		emu_pair_count(pc, a & ~(PG - 1));
+	}
 	if (a < 0x2000) {
 		if (load)
 			*reg(mc, rt) = low_rd(a, size);
@@ -3223,7 +3273,22 @@ static uint32_t h_assert(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
 	const volatile uint32_t *ctx2 = (const volatile uint32_t *)0x817909B8u;
 	uint32_t spsr = ctx1[16];
 	uint32_t bank = diag_bank_for_mode(spsr);
+	static unsigned queue_full_n;
 
+	if (str_ends_with(str(b), "threadx_os.c") && c == 0x33c) {
+		/* MMI P_APP does not drain its SMS READ_CNF queue under
+		 * FPLinux, so a full ME listing overflows it once per entry.
+		 * AT's P_ATC copy still answers; keep the drop non-fatal. */
+		queue_full_n++;
+		if (queue_full_n <= 4 || (queue_full_n % 64) == 0) {
+			printf("!! stock assert: %s / %s / %#x / %#x\n",
+			       str(a), str(b), c, d);
+			printf("   soft queue-full #%u: returning without exit\n",
+			       queue_full_n);
+			fflush(stdout);
+		}
+		return 0;
+	}
 	printf("!! stock assert: %s / %s / %#x / %#x\n", str(a), str(b), c, d);
 	printf("   raw a=%#x b=%#x c=%#x d=%#x; str(a)=\"%s\" str(b)=\"%s\"\n",
 	       a, b, c, d, str(a), str(b));
@@ -3234,10 +3299,27 @@ static uint32_t h_assert(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
 	if (soft_dsp_assert_n < 64 &&
 	    ((str_ends_with(str(b), "dspintisr.c") && c == 0x24b) ||
 	     (str_ends_with(str(b), "systeminfo.c") && c == 0xb90) ||
-	     (str_ends_with(str(b), "wl1c_srch_inter_rat.c") && c == 0x30f))) {
+	     (str_ends_with(str(b), "wl1c_srch_inter_rat.c") && c == 0x30f) ||
+	     (str_ends_with(str(b), "threadx_os.c") && c == 0x33c))) {
 		soft_dsp_assert_n++;
 		printf("   soft assert #%u (%s:%#x): returning without exit\n",
 		       soft_dsp_assert_n, str(b), c);
+		{
+			FILE *af = fopen("/tmp/fplinux-assert.log", "a");
+
+			if (af) {
+				fprintf(af, "t=%u %s:%#x detail=%s\n",
+					rtp ? (unsigned)(rtp_now() / 1000) : 0,
+					str(b), c,
+					d == H_SPRINTF_BUF ?
+						(char *)(uintptr_t)H_SPRINTF_BUF :
+						(d ? str(d) : ""));
+				fclose(af);
+			}
+		}
+		if (soft_dsp_assert_n == 1 &&
+		    str_ends_with(str(b), "dspintisr.c"))
+			rtp_report(200);
 		fflush(stdout);
 		return 0;
 	}
@@ -3565,10 +3647,11 @@ static void cli_send(int i, const void *p, size_t len)
  * thread) and only ever publishes values parsed from the AT task's own answers
  * on the ATC link. Nothing is invented: invalid/absent answers publish -1 and
  * an empty operator name (the driver's unknown defaults). */
-enum { PC_NONE, PC_CSQ, PC_CREG, PC_COPS, PC_CPIN, PC_CFUN, PC_CMGL };
+enum { PC_NONE, PC_CSQ, PC_CREG, PC_COPS, PC_CPIN, PC_CFUN, PC_CMGL, PC_CIMI };
 static volatile int prod_active, prod_cmd, prod_done, prod_ok;
+static volatile int prod_sms_dirty = 1;
 /* Set once the CP answers +CPIN: READY; shared with the search gate. */
-static char prod_line[160], prod_buf[4096];
+static char prod_line[160], prod_buf[65536];
 static size_t prod_llen, prod_blen;
 static volatile unsigned prod_csq_rssi;
 static volatile int prod_csq_valid;
@@ -3576,6 +3659,8 @@ static volatile unsigned prod_creg_stat;
 static volatile int prod_creg_valid;
 static volatile char prod_cops_name[64];
 static volatile int prod_cops_valid, prod_cops_mode, prod_cops_act = -1;
+static char prod_plmn[8];
+static int prod_plmn_len;
 static int prod_sysfs_warned;
 
 static void prod_sysfs_write(const char *attr, const char *val)
@@ -3628,6 +3713,24 @@ static void prod_parse_line(const char *line)
 		if (ok) {
 			prod_creg_stat = stat;
 			prod_creg_valid = 1;
+		}
+	} else if (prod_cmd == PC_CIMI) {
+		const char *p = line;
+
+		if (!strncmp(p, "+CIMI:", 6))
+			p += 6;
+		while (*p == ' ')
+			p++;
+		size_t n = strlen(p);
+		int digits = n >= 5 && n <= 15;
+
+		for (size_t i = 0; digits && i < n; i++)
+			if (p[i] < '0' || p[i] > '9')
+				digits = 0;
+		if (digits) {
+			memcpy(prod_plmn, p, 5);
+			prod_plmn[5] = 0;
+			prod_plmn_len = 5;
 		}
 	} else if (prod_cmd == PC_COPS && !strncmp(line, "+COPS:", 6)) {
 		unsigned mode, fmt;
@@ -3686,13 +3789,13 @@ static void prod_feed(const uint8_t *p, uint32_t len)
 	}
 }
 
-static char prod_sms_last[4096];
+static char prod_sms_last[65536];
 static size_t prod_sms_last_len;
 
 static void prod_publish_sms(const char *response, size_t length)
 {
-	struct fplinux_sms_inbox inbox;
-	char encoded[4096];
+	static struct fplinux_sms_inbox inbox;
+	static char encoded[65536];
 	size_t encoded_len;
 	char temp[] = "/run/fplinux-sms/.inbox.tmp";
 	const char *path = FPLINUX_SMS_INBOX_PATH;
@@ -3759,6 +3862,8 @@ static uint32_t h_mux_write(uint32_t data, uint32_t len, uint32_t link)
 	}
 	line[k] = 0;
 	printf("  AT< link %u: %s\n", link, line);
+	if (strstr(line, "+CMTI:"))
+		prod_sms_dirty = 1;
 	/* answers (link 1) go to the client that asked; unsolicited lines
 	 * (link 0: RING, ^CEND, +CMTI ...) and answers nobody waits for go to all;
 	 * the rest of an answer whose client left is dropped (mocord_at.h) */
@@ -3894,6 +3999,476 @@ static uint32_t h_nv_write(uint32_t id, uint32_t len, uint32_t src)
 	return 0;
 }
 
+/* ---- usernv (IDs 50000..65535): SMS ME storage on NAND volume "K" ----
+ *
+ * The stock AP SMS callbacks call CP nv_read/nv_write with IDs 0xc381..0xc448.
+ * Those IDs dispatch to CP's usernv layer (0x80aa4280/42d8/433c/43a2), which
+ * reads/writes the VNTS volume on block device "K" (fota_staging).  Stock's
+ * nv_init is skipped in mocord and CP's NAND page hook returns blank pages,
+ * so the usernv ready flag stays 0 and every SMS read/write returns 7/2:
+ * InitNv sees 200 free slots and MEWriteSms cannot store incoming messages.
+ * Keep the records in a small RAM overlay instead, seeded at setup from the
+ * live read-only NAND stream so existing stock SMS remain readable, and let
+ * new CP writes update the overlay (never touching NAND). */
+struct usernv_rec {
+	uint16_t id;
+	uint16_t len;
+	uint8_t *data;
+};
+static struct usernv_rec *usernv_recs;
+static unsigned n_usernv, cap_usernv;
+static unsigned usernv_read_n, usernv_write_n, usernv_delete_n;
+
+static struct usernv_rec *usernv_find(uint32_t id)
+{
+	for (unsigned i = 0; i < n_usernv; i++)
+		if (usernv_recs[i].id == id)
+			return &usernv_recs[i];
+	return NULL;
+}
+
+static int usernv_put(uint32_t id, uint32_t len, const void *src)
+{
+	struct usernv_rec *r = usernv_find(id);
+	uint8_t *p = malloc(len ? len : 1);
+
+	if (!p)
+		return 0;
+	if (len)
+		memcpy(p, src, len);
+	if (r) {
+		free(r->data);
+	} else {
+		if (n_usernv == cap_usernv) {
+			unsigned ncap = cap_usernv ? cap_usernv * 2 : 512;
+			struct usernv_rec *np =
+				realloc(usernv_recs,
+					(size_t)ncap * sizeof(*usernv_recs));
+
+			if (!np) {
+				free(p);
+				return 0;
+			}
+			usernv_recs = np;
+			cap_usernv = ncap;
+		}
+		r = &usernv_recs[n_usernv++];
+		r->id = (uint16_t)id;
+	}
+	r->len = (uint16_t)len;
+	r->data = p;
+	return 1;
+}
+
+static uint32_t h_usernv_size(uint32_t id, uint32_t b, uint32_t c, uint32_t d)
+{
+	struct usernv_rec *r;
+
+	(void)b; (void)c; (void)d;
+	if (id < 50000u || id > 65535u)
+		return 2;
+	r = usernv_find(id);
+	return r ? r->len : 0;
+}
+
+static uint32_t h_usernv_read(uint32_t id, uint32_t len, uint32_t dst,
+			      uint32_t d)
+{
+	struct usernv_rec *r;
+	unsigned n = usernv_read_n++;
+
+	(void)d;
+	if (id < 50000u || id > 65535u || !len || !dst)
+		return 2;
+	r = usernv_find(id);
+	if (!r || r->len != len) {
+		if (n < 4)
+			printf("  usernv read#%u id %#x len %u -> %s\n", n, id,
+			       len, r ? "size mismatch" : "missing");
+		return r ? 2 : 1;
+	}
+	memcpy((void *)(uintptr_t)dst, r->data, len);
+	if (n < 4)
+		printf("  usernv read#%u id %#x len %u -> ok\n", n, id,
+		       len);
+	return 0;
+}
+
+static uint32_t h_usernv_write(uint32_t id, uint32_t len, uint32_t src,
+			       uint32_t d)
+{
+	unsigned n = usernv_write_n++;
+
+	(void)d;
+	if (id < 50000u || id > 65535u || !len || !src)
+		return 2;
+	if (!usernv_put(id, len, (const void *)(uintptr_t)src))
+		return 1;
+	if (n < 64)
+		printf("  usernv write#%u id %#x len %u -> ok\n", n, id,
+		       len);
+	return 0;
+}
+
+static uint32_t h_usernv_delete(uint32_t first, uint32_t last, uint32_t c,
+				uint32_t d)
+{
+	unsigned n = usernv_delete_n++;
+
+	(void)c; (void)d;
+	if (first < 50000u || last > 65535u)
+		return 2;
+	if (last < first)
+		return 0;
+	for (unsigned i = 0; i < n_usernv;) {
+		if (usernv_recs[i].id >= first && usernv_recs[i].id <= last) {
+			free(usernv_recs[i].data);
+			usernv_recs[i] = usernv_recs[--n_usernv];
+		} else {
+			i++;
+		}
+	}
+	if (n < 64)
+		printf("  usernv delete#%u %#x..%#x -> ok\n", n, first,
+		       last);
+	return 0;
+}
+
+static uint32_t call_thumb_orig(uint32_t at, void *rehook,
+				uint32_t a, uint32_t b, uint32_t c, uint32_t d);
+
+/* AP SMS callbacks enter CP through these CP NV API wrappers (0x80a39da4
+ * read, 0x80a39db4 write, 0x80a39dc4 delete).  Intercept usernv IDs before
+ * their usernv-ready byte and mutex guards; non-usernv AP NV accesses keep
+ * the original (not-ready under the skipped nv_init) behaviour. */
+static uint32_t h_nv_api_read(uint32_t id, uint32_t len, uint32_t dst,
+			      uint32_t d)
+{
+	if (id >= 50000u && id <= 65535u) {
+		uint32_t r = h_usernv_read(id, len, dst, d);
+
+		/* SMS records carry the SIM id in their first word.  Stock's
+		 * AT engine is attached to the default SIM (0), so a record
+		 * saved under SIM 1 is routed to the other SIM's AT state and
+		 * stalls AT+CMGL=4 at the first such slot.  Present the
+		 * unchanged PDU/status fields under the active SIM id so AT
+		 * can enumerate every ME slot. */
+		if (!r && id >= 0xc381u && id <= 0xc448u && len == 232u &&
+		    dst) {
+			uint8_t *rec = (uint8_t *)(uintptr_t)dst;
+
+			rec[0] = rec[1] = rec[2] = rec[3] = 0;
+		}
+		return r;
+	}
+	/* The original 0x80a39da4 veneer branches to CP 0x80a3a0f8, which is
+	 * hooked as nv_read -> h_nv_read (fixed nv.bin + RAM overrides).  Call
+	 * the C hook directly to avoid restoring/repatching the veneer on every
+	 * NV access. */
+	return h_nv_read(id, len, dst);
+}
+
+static uint32_t h_nv_api_write(uint32_t id, uint32_t len, uint32_t src,
+			       uint32_t d)
+{
+	if (id >= 50000u && id <= 65535u)
+		return h_usernv_write(id, len, src, d);
+	/* The original 0x80a39db4 veneer branches to CP 0x80a3a17e, hooked as
+	 * nv_write -> h_nv_write. */
+	return h_nv_write(id, len, src);
+}
+
+static uint32_t h_nv_api_delete(uint32_t first, uint32_t last, uint32_t c,
+				uint32_t d)
+{
+	if (first >= 50000u && last <= 65535u)
+		return h_usernv_delete(first, last, c, d);
+	return call_thumb_orig(0x80A39DC4u, (void *)h_nv_api_delete, first,
+			       last, c, d);
+}
+
+/* Live read-only NAND layout and the stock fota_staging ("K") VSM volume. */
+#define NAND_RAW_PAGE_BYTES 2112u
+#define NAND_PAGE_MAIN_BYTES 2048u
+#define NAND_PAGES_PER_BLOCK 64u
+#define SMS_NV_START_BLOCK 125u
+#define SMS_NV_BLOCKS 32u
+#define SMS_NV_SECTORS 3024u
+#define SMS_NV_SECTOR_BYTES 1024u
+#define SMS_NV_VIRTUAL_BLOCKS 24u
+#define SMS_NV_SECTORS_PER_VBLOCK 126u
+
+static uint8_t nand_gf[63];
+
+static void nand_gf_init(void)
+{
+	unsigned v = 1;
+
+	for (unsigned i = 0; i < 63; i++) {
+		nand_gf[i] = (uint8_t)v;
+		v <<= 1;
+		if (v & 64u)
+			v ^= 0x43u;
+	}
+}
+
+static uint16_t get_le16(const uint8_t *p)
+{
+	return (uint16_t)(p[0] | (p[1] << 8));
+}
+
+static uint32_t get_le32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+	       ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint32_t get_be32(const uint8_t *p)
+{
+	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+	       ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static uint16_t nv_sum(const uint8_t *p, size_t len)
+{
+	uint32_t total = 0;
+
+	for (size_t o = 0; o + 1 < len; o += 2)
+		total += (uint32_t)p[o] | ((uint32_t)p[o + 1] << 8);
+	if (len & 1)
+		total += p[len - 1];
+	total = (total & 0xFFFFu) + (total >> 16);
+	total = (total & 0xFFFFu) + (total >> 16);
+	return (uint16_t)(~total & 0xFFFFu);
+}
+
+/* Decode one stock NAND sector's OOB metadata tag (see running_nv._metadata):
+ * 44-bit codeword (2 parity nibbles + 32 address bits + 4 padding bits) in
+ * spare[1..3] and spare[25..31], BCH-protected over GF(2^6). */
+static int nand_meta_tag(const uint8_t *spare, unsigned *gen, unsigned *vb,
+			 unsigned *vs)
+{
+	uint8_t fb[8];
+	uint32_t packed;
+	uint64_t cw;
+	uint32_t parity;
+
+	fb[0] = spare[3];
+	memcpy(fb + 1, spare + 25, 7);
+	if (fb[0] == 0xFF && fb[1] == 0xFF && fb[2] == 0xFF &&
+	    fb[3] == 0xFF)
+		return 0;
+	parity = ((uint32_t)spare[1] << 4) | (spare[2] >> 4);
+	cw = (uint64_t)parity | ((uint64_t)get_be32(fb) << 12);
+	for (unsigned pass = 0; pass < 2; pass++) {
+		uint8_t first = 0, third = 0;
+
+		for (unsigned bit = 0; bit < 44; bit++)
+			if (cw & (1ULL << bit)) {
+				first ^= nand_gf[bit];
+				third ^= nand_gf[(bit * 3) % 63];
+			}
+		if (!first && !third)
+			break;
+		if (pass)
+			return 0;
+		{
+			uint64_t fix = 0;
+			for (unsigned a = 0; a < 44 && !fix; a++) {
+				if (nand_gf[a] == first &&
+				    nand_gf[(a * 3) % 63] == third)
+					fix = 1ULL << a;
+			}
+			for (unsigned a = 0; a < 44 && !fix; a++)
+				for (unsigned b = a + 1; b < 44; b++)
+					if ((nand_gf[a] ^ nand_gf[b]) ==
+						    first &&
+					    (nand_gf[(a * 3) % 63] ^
+					     nand_gf[(b * 3) % 63]) ==
+						    third) {
+						fix = (1ULL << a) |
+						      (1ULL << b);
+						break;
+					}
+			if (!fix)
+				return 0;
+			cw ^= fix;
+		}
+	}
+	{
+		uint32_t w = (uint32_t)(cw >> 12);
+
+		fb[0] = (uint8_t)(w >> 24);
+		fb[1] = (uint8_t)(w >> 16);
+		fb[2] = (uint8_t)(w >> 8);
+		fb[3] = (uint8_t)w;
+	}
+	packed = get_le32(fb);
+	*gen = packed & 0x7Fu;
+	{
+		uint32_t logical = (packed >> 7) & 0xFFFFFFu;
+		unsigned vblock = logical / 2048u;
+		unsigned sector = logical % 2048u;
+
+		if (*gen == 0x7Fu || vblock >= SMS_NV_VIRTUAL_BLOCKS ||
+		    sector >= SMS_NV_SECTORS_PER_VBLOCK)
+			return 0;
+		*vb = vblock;
+		*vs = sector;
+	}
+	return 1;
+}
+
+static int read_exact(int fd, uint8_t *buf, size_t len)
+{
+	while (len) {
+		ssize_t n = read(fd, buf, len);
+
+		if (n <= 0)
+			return -1;
+		buf += n;
+		len -= (size_t)n;
+	}
+	return 0;
+}
+
+/* Seed the usernv overlay with every checksum-valid record in the live
+ * fota_staging VNTS volume.  FPLinux's read-only NAND driver exposes raw
+ * 2112-byte pages (2048 main + 64 OOB); reconstruct the logical VSM volume
+ * by taking the newest generation of each sector, then follow the volume's
+ * duplicate index and record checksums. */
+static void usernv_seed_from_nand(void)
+{
+	const char *path = getenv("MOCORD_SMS_NV");
+	const size_t block_bytes = NAND_PAGES_PER_BLOCK * NAND_RAW_PAGE_BYTES;
+	const size_t vol_bytes = SMS_NV_SECTORS * SMS_NV_SECTOR_BYTES;
+	uint8_t *blk = NULL, *vol = NULL;
+	int16_t *sector_gen = NULL;
+	int fd = -1;
+	unsigned seeded = 0, sms_seeded = 0;
+	unsigned min_id, max_id, scount, sbytes, rcount, ibytes, idx_sectors;
+
+	if (!path || !*path)
+		path = "/dev/ums9117-nand-raw";
+	if (!strcmp(path, "0"))
+		return;
+	nand_gf_init();
+	fd = open(path, O_RDONLY);
+	if (fd < 0) {
+		printf("  usernv: %s: %s (empty RAM store)\n", path,
+		       strerror(errno));
+		return;
+	}
+	blk = malloc(block_bytes);
+	vol = calloc(SMS_NV_SECTORS, SMS_NV_SECTOR_BYTES);
+	sector_gen = malloc(SMS_NV_SECTORS * sizeof(*sector_gen));
+	if (!blk || !vol || !sector_gen)
+		goto out;
+	for (unsigned i = 0; i < SMS_NV_SECTORS; i++)
+		sector_gen[i] = -1;
+	if (lseek(fd, (off_t)SMS_NV_START_BLOCK * (off_t)block_bytes,
+		  SEEK_SET) < 0) {
+		printf("  usernv: %s: seek: %s\n", path, strerror(errno));
+		goto out;
+	}
+	for (unsigned b = 0; b < SMS_NV_BLOCKS; b++) {
+		if (read_exact(fd, blk, block_bytes)) {
+			printf("  usernv: %s: short NAND read at block %u\n",
+			       path, SMS_NV_START_BLOCK + b);
+			goto out;
+		}
+		for (unsigned p = 1; p < NAND_PAGES_PER_BLOCK; p++) {
+			for (unsigned s = 0; s < 2; s++) {
+				const uint8_t *page =
+					blk + p * NAND_RAW_PAGE_BYTES;
+				const uint8_t *spare =
+					page + NAND_PAGE_MAIN_BYTES + s * 32;
+				unsigned gen, vb, vs;
+
+				if (!nand_meta_tag(spare, &gen, &vb, &vs))
+					continue;
+				{
+					unsigned sec = vb *
+						       SMS_NV_SECTORS_PER_VBLOCK +
+						       vs;
+
+					if (sec >= SMS_NV_SECTORS)
+						continue;
+					if ((int)gen >= sector_gen[sec]) {
+						sector_gen[sec] = (int16_t)gen;
+						memcpy(vol +
+							       sec *
+								       SMS_NV_SECTOR_BYTES,
+						       page + s * 1024, 1024);
+					}
+				}
+			}
+		}
+	}
+	if (memcmp(vol, "VNTS", 4) ||
+	    memcmp(vol + SMS_NV_SECTOR_BYTES, "VNTS", 4)) {
+		printf("  usernv: %s: no VNTS header in fota_staging\n", path);
+		goto out;
+	}
+	min_id = get_le16(vol + 8);
+	max_id = get_le16(vol + 10);
+	scount = get_le16(vol + 12);
+	sbytes = get_le16(vol + 14);
+	rcount = get_le16(vol + 16);
+	ibytes = get_le16(vol + 18);
+	if (min_id != 50000u || max_id != 65535u ||
+	    scount != SMS_NV_SECTORS || sbytes != SMS_NV_SECTOR_BYTES ||
+	    rcount != max_id - min_id + 1 || ibytes != 16u ||
+	    vol[20] != 1 || vol[21] != 1) {
+		printf("  usernv: unexpected VNTS header %u..%u/%u/%u/%u\n",
+		       min_id, max_id, scount, sbytes, rcount);
+		goto out;
+	}
+	idx_sectors = (rcount * ibytes + sbytes - 1) / sbytes;
+	if ((2u + 2u * idx_sectors) > scount) {
+		printf("  usernv: VNTS index out of range\n");
+		goto out;
+	}
+	{
+		const uint8_t *idx = vol + 2u * sbytes;
+
+		for (unsigned i = 0; i < rcount; i++) {
+			const uint8_t *e = idx + i * ibytes;
+			uint16_t chk = get_le16(e), len = get_le16(e + 2);
+			uint32_t addr = get_le32(e + 4);
+			const uint8_t *rec;
+
+			if (!chk && !len && !addr)
+				continue;
+			if (chk != nv_sum(e + 2, 14))
+				continue;
+			if ((uint64_t)addr + 12u + len > vol_bytes)
+				continue;
+			rec = vol + addr;
+			if (get_le16(rec + 4) != min_id + i ||
+			    get_le16(rec + 6) != len ||
+			    !(get_le32(rec + 8) & 1u) ||
+			    get_le16(rec) != nv_sum(rec + 4, 8) ||
+			    get_le16(rec + 2) != nv_sum(rec + 12, len))
+				continue;
+			if (!usernv_put(min_id + i, len, rec + 12))
+				continue;
+			seeded++;
+			if (min_id + i >= 0xc381u &&
+			    min_id + i <= 0xc448u)
+				sms_seeded++;
+		}
+	}
+	printf("  usernv: seeded %u records (%u SMS slots) from %s\n",
+	       seeded, sms_seeded, path);
+out:
+	if (fd >= 0)
+		close(fd);
+	free(blk);
+	free(vol);
+	free(sector_gen);
+}
+
 static struct {
 	uint32_t irq, handler;
 } isrs[64];
@@ -3971,6 +4546,7 @@ struct txctx {
 	unsigned long regspace[128]; /* the signal frame's VFP block */
 	uint64_t since, run_us; /* MOCORD_RTPROF */
 	uint32_t max_us, max_at, n;
+	uint64_t emu, emu_us;
 };
 static struct txctx tx_idle, tx_slots[160], *tx_now = &tx_idle;
 
@@ -4059,6 +4635,8 @@ static void tx_save(ucontext_t *uc)
 
 		tx_now->run_us += d;
 		tx_now->n++;
+		tx_now->emu += emu_n - rtp_emu0;
+		tx_now->emu_us += emu_us - rtp_emu_us0;
 		if (d > tx_now->max_us) {
 			tx_now->max_us = d;
 			tx_now->max_at = (uint32_t)now;
@@ -4329,6 +4907,8 @@ static const char *lte_lock(void)
 }
 #endif
 
+static void fix_io_pointers(void);
+
 static const char *tx_name(uint32_t thread)
 {
 	if (!thread)
@@ -4350,23 +4930,31 @@ static void tx_load(ucontext_t *uc)
 		 * (1, cpsr, r0..r12, lr, pc) at [thread + 8] */
 		uint32_t *f = *(uint32_t **)(uintptr_t)(next + 8);
 
+		int parked_hit = 0;
+
 		if (f[0] != 1)
 			die("thread %#x: unexpected first frame type %#x", next,
 			    f[0]);
 		for (unsigned k = 0; k < n_parked; k++)
 			if (!strcmp(parked[k], tx_name(next)))
-				*(uint32_t *)(uintptr_t)(next + 0x60) =
-					(uint32_t)(uintptr_t)parked_entry;
+				parked_hit = 1;
 		for (int i = 0; i < 13; i++)
 			c->regs[i] = f[2 + i];
 		c->regs[13] = (uint32_t)(uintptr_t)(f + 17);
 		c->regs[14] = f[15];
 		c->regs[15] = f[16] & ~1u;
 		c->regs[16] = 0x10 | ((f[1] & 0x20) || (f[16] & 1) ? 0x20 : 0);
+		if (parked_hit) {
+			/* Run the sleeping stub instead of the stock entry.
+			 * This binary is Thumb, so keep the T bit set. */
+			c->regs[15] = (uint32_t)(uintptr_t)parked_entry & ~1u;
+			c->regs[16] = 0x30;
+		}
 		memcpy(c->regspace, uc->uc_regspace, sizeof(c->regspace));
 		c->virq = 0;
 		c->live = 1;
 	}
+	fix_io_pointers();
 	if (next)
 		(*(volatile uint32_t *)(uintptr_t)(next + 4))++; /* run count */
 	TX_CUR = next;
@@ -4382,6 +4970,7 @@ static void tx_load(ucontext_t *uc)
 		getrusage(RUSAGE_SELF, &rtp_ru);
 		rtp_cpu0 = rtp_cpu();
 		rtp_emu0 = emu_n;
+		rtp_emu_us0 = emu_us;
 		rtp_printf0 = printf_n;
 		rtp_printf_us0 = printf_us;
 		rtp_usleep_us0 = usleep_us;
@@ -4679,7 +5268,7 @@ static void l113_gate_eval(struct l113_gate *g)
 {
 	memset(g, 0, sizeof(*g));
 	g->base = *(const volatile uint32_t *)(uintptr_t)GPTA_WCDMA_BASE_PTR;
-	if (g->base != GPTA_WCDMA_BASE) {
+	if (g->base != GPTA_WCDMA_BASE && g->base != IO_ALIAS_E00F) {
 		g->why = L113_NO_BASE;
 		return;
 	}
@@ -4859,7 +5448,8 @@ static void l115_gate_eval(struct l115_gate *g)
 		g->why = L115_BAD_PTR;
 		return;
 	}
-	if (g->base != GPTA_WCDMA_BASE || !g->count || g->count > 0x20u) {
+	if ((g->base != GPTA_WCDMA_BASE && g->base != IO_ALIAS_E00F) ||
+	    !g->count || g->count > 0x20u) {
 		g->why = L115_NO_STATE;
 		return;
 	}
@@ -5398,11 +5988,13 @@ static void rtp_report(unsigned last_events)
 			}
 	}
 	for (int k = 0; k < 24 && top[k]; k++)
-		printf("rtprof:  %-22s %8llu us in %6u runs, longest %6u us (at %u ms)\n",
+		printf("rtprof:  %-22s %8llu us in %6u runs, longest %6u us (at %u ms), emu %llu/%llu us\n",
 		       top[k]->thread ? tx_name(top[k]->thread) :
 					"(mocord idle loop)",
 		       (unsigned long long)top[k]->run_us, top[k]->n,
-		       top[k]->max_us, top[k]->max_at / 1000);
+		       top[k]->max_us, top[k]->max_at / 1000,
+		       (unsigned long long)top[k]->emu,
+		       (unsigned long long)top[k]->emu_us);
 	printf("rtprof: interrupts %lu, handlers %llu us, longest %u us; waited:",
 	       irq_n, (unsigned long long)irq_us, irq_max_us);
 	for (int k = 0; k < 6; k++)
@@ -5437,6 +6029,33 @@ static void rtp_report(unsigned last_events)
 			break;
 		printf(" %#x:%u", emu_tab[best].pc, emu_tab[best].n);
 		emu_tab[best].n = 0; /* (destructive: the report is the end) */
+	}
+	printf("\n");
+	printf("rtprof: emulated I/O by page:");
+	for (int k = 0; k < 24; k++) {
+		unsigned best = 0;
+
+		for (unsigned i = 1; i < EMU_A_N; i++)
+			if (emu_addr[i].n > emu_addr[best].n)
+				best = i;
+		if (!emu_addr[best].n)
+			break;
+		printf(" %#x:%u", emu_addr[best].addr, emu_addr[best].n);
+		emu_addr[best].n = 0;
+	}
+	printf("\n");
+	printf("rtprof: emulated I/O pairs (pc@page):");
+	for (int k = 0; k < 24; k++) {
+		unsigned best = 0;
+
+		for (unsigned i = 1; i < EMU_P_N; i++)
+			if (emu_pair[i].n > emu_pair[best].n)
+				best = i;
+		if (!emu_pair[best].n)
+			break;
+		printf(" %#x@%#x:%u", emu_pair[best].pc,
+		       emu_pair[best].addr, emu_pair[best].n);
+		emu_pair[best].n = 0;
 	}
 	printf("\n");
 	if (last_events > RTP_EV)
@@ -6829,17 +7448,57 @@ static uint32_t h_flag_set(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
 
 /* Run-139 diagnostics: trace the WCDMA-sleep path that precedes the
  * post-LDO[23] guest freeze, and allow the watchdog to snapshot it. */
+
+/* SMS receive-path diagnostics: trace whether CP reaches the storage handler
+ * and the ME writer when a real SMS-DELIVER arrives. */
+static unsigned sms_save_n, sms_mewrite_n;
+static uint32_t h_sms_save(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
+{
+	unsigned n = sms_save_n++;
+	if (n < 64)
+		printf("  sms-save#%u a=%#x b=%#x c=%#x d=%#x lr=%#x\n",
+		       n, a, b, c, d, hook_lr_at_depth());
+	return call_thumb_orig(0x81180A2Cu, (void *)h_sms_save, a, b, c, d);
+}
+static uint32_t h_sms_mewrite(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
+{
+	unsigned n = sms_mewrite_n++;
+	if (n < 64)
+		printf("  sms-mewrite#%u a=%#x b=%#x c=%#x d=%#x lr=%#x\n",
+		       n, a, b, c, d, hook_lr_at_depth());
+	return call_thumb_orig(0x81180770u, (void *)h_sms_mewrite, a, b, c, d);
+}
+
 static unsigned wslp_n;
 static uint32_t h_wslp_main(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
 {
+	static int after_init;
+	static int after_set;
+	static unsigned after_ms;
 	unsigned n = wslp_n++;
 	uint32_t t = rtp ? (unsigned)(rtp_now() / 1000) : 0;
 	uint32_t r;
+	int skip;
 
+	if (!after_init) {
+		const char *e = getenv("MOCORD_WSLP_ORIGINAL_AFTER");
+		if (e && *e) {
+			after_ms = (unsigned)strtoul(e, NULL, 0);
+			after_set = 1;
+		}
+		after_init = 1;
+	}
 	printf("  wslp-main#%u enter t=%u a=%#x b=%#x lr=%#x in_hook=%d virq=%d\n",
 	       n, t, a, b, hook_lr_at_depth(), in_hook, virq_off);
 	fflush(stdout);
-	if (t > 20000u) {
+	/* Optional card override: keep skipping the early idle WSLP calls but
+	 * allow the original sleep path after after_ms (e.g. once camped).
+	 * Without it, preserve the run-140 late-WSLP skip. */
+	if (after_set)
+		skip = (t > 20000u && t < after_ms);
+	else
+		skip = (t > 20000u);
+	if (skip) {
 		printf("  wslp-main#%u skip t=%u (avoid post-sleep guest freeze)\n",
 		       n, t);
 		fflush(stdout);
@@ -7306,6 +7965,368 @@ static void later_prio(const char *want, uint32_t newprio)
 	printf("  prio: no thread \"%s\"\n", want);
 }
 
+/* Repoint stock's GPTA/WCDMA base-pointer globals at the low /dev/mem
+ * aliases so the hot high_res_timer and WCDMA paths no longer take a
+ * SIGSEGV per register access.  Run before protocol power-on (and again
+ * just before it) once CP init has filled the globals. */
+static int alias_token_ok(const char *t, size_t i)
+{
+	static const char *const names[][3] = {
+		{ "e0", "gpta+4000" },
+		{ "f0", "wcdma" },
+		{ "f4", "gpta" },
+		{ "f8", "gpta-14000" },
+		{ "fc", "gpta-18000" },
+		{ "f100", "gpta-10000" },
+		{ "r0", "reg-14078" },
+		{ "r1", "reg-1407c" },
+		{ "r2", "reg-18140" },
+		{ "r3", "reg-18144" },
+		{ "e076" },
+	};
+
+	if (!strcmp(t, "all"))
+		return 1;
+	if (!strcmp(t, "regs"))
+		return i >= 6 && i <= 9;
+	for (size_t k = 0; k < sizeof(names[i]) / sizeof(names[i][0]); k++)
+		if (names[i][k] && !strcmp(t, names[i][k]))
+			return 1;
+	return 0;
+}
+
+static int alias_wanted(const char *mode, size_t i)
+{
+	char buf[128], *save = NULL, *t;
+
+	if (!mode || !*mode || !strcmp(mode, "all") ||
+	    !strcmp(mode, "base") || !strcmp(mode, "noptr"))
+		return 1;
+	if (!strcmp(mode, "0") || !strcmp(mode, "none"))
+		return 0;
+	if (!strcmp(mode, "wcdma"))
+		return i == 1;
+	if (!strcmp(mode, "gpta"))
+		return i != 1;
+	if (!strcmp(mode, "gpta-main"))
+		return i >= 2 && i <= 5;
+	strncpy(buf, mode, sizeof(buf) - 1);
+	buf[sizeof(buf) - 1] = 0;
+	for (t = strtok_r(buf, ",", &save); t;
+	     t = strtok_r(NULL, ",", &save))
+		if (alias_token_ok(t, i))
+			return 1;
+	return 0;
+}
+
+struct io_alias {
+	uint32_t slot, old, alias;
+};
+static const struct io_block {
+	uint32_t phys, len, alias;
+} io_blocks[] = {
+	{ 0xE0020000u, 0x10000u, IO_ALIAS_E002 },
+	{ 0xE0010000u, 0x10000u, IO_ALIAS_E001 },
+	{ 0xE00F2000u, 0x1000u, IO_ALIAS_E00F },
+	{ 0xE0400000u, 0x100000u, IO_ALIAS_E040 },
+	{ 0xE0740000u, 0x10000u, IO_ALIAS_E074 },
+	{ 0xE071F000u, 0x1000u, IO_ALIAS_E071 },
+	{ 0xE0760000u, 0x10000u, IO_ALIAS_E076 },
+	{ 0xE0750000u, 0x10000u, IO_ALIAS_E075 },
+	{ 0xE0590000u, 0x10000u, IO_ALIAS_E059 },
+	{ 0xE05E0000u, 0x10000u, IO_ALIAS_E05E },
+};
+#define ALIAS_PLAN_N 192
+static struct io_alias alias_plan[ALIAS_PLAN_N];
+static unsigned alias_plan_n;
+static int alias_plan_ready;
+
+static uint32_t io_alias_for(uint32_t v)
+{
+	for (size_t i = 0; i < sizeof(io_blocks) / sizeof(io_blocks[0]); i++)
+		if (v >= io_blocks[i].phys && v < io_blocks[i].phys + io_blocks[i].len)
+			return io_blocks[i].alias + (v - io_blocks[i].phys);
+	return 0;
+}
+
+static void alias_add(uint32_t slot, uint32_t old, uint32_t alias)
+{
+	for (unsigned i = 0; i < alias_plan_n; i++)
+		if (alias_plan[i].slot == slot) {
+			if (alias_plan[i].old != old) {
+				alias_plan[i].old = old;
+				alias_plan[i].alias = alias;
+			}
+			return;
+		}
+	if (alias_plan_n < ALIAS_PLAN_N)
+		alias_plan[alias_plan_n++] = (struct io_alias){ slot, old, alias };
+}
+
+static void scan_io_pointers(void)
+{
+	/* The GPTA/WCDMA register base pointers and the WCDMA/RF pointer
+	 * tables live in this small CP data window.  Redirect every word
+	 * that starts in one of the mapped device blocks. */
+	for (uint32_t a = 0x81730000u; a < 0x81760000u; a += 4u) {
+		uint32_t v = *(const volatile uint32_t *)(uintptr_t)a;
+		uint32_t al = io_alias_for(v);
+
+		if (al)
+			alias_add(a, v, al);
+	}
+}
+
+static void patch_code_literals(void)
+{
+	static const struct {
+		uint32_t lo, hi;
+	} ranges[] = {
+		{ 0x80D85BD0u, 0x80D85CA0u },
+		{ 0x810C0B6Cu, 0x810C0B90u },
+		{ 0x80C92340u, 0x80C92370u },
+		{ 0x80C3CD90u, 0x80C3CDC0u },
+	};
+
+	for (size_t r = 0; r < sizeof(ranges) / sizeof(ranges[0]); r++)
+		for (uint32_t a = ranges[r].lo; a < ranges[r].hi;
+		     a += 4u) {
+			volatile uint32_t *p =
+				(volatile uint32_t *)(uintptr_t)a;
+			uint32_t al = io_alias_for(*p);
+
+			if (al && *p != al) {
+				*p = al;
+				__builtin___clear_cache((char *)(uintptr_t)a,
+							(char *)(uintptr_t)(a + 4));
+			}
+		}
+}
+
+static void patch_code_immediates(void)
+{
+	/* The E041A000 helper uses two SUB.W immediates to form its base.
+	 * With the 1 MiB E040..E04F alias at 0x50006000, E041A000 maps to
+	 * 0x50020000; these two immediates sum to -0x50020000 mod 2^32. */
+	static const struct {
+		uint32_t addr;
+		uint8_t old[4], newb[4];
+	} fixes[] = {
+		{ 0x810C1C90u, { 0xa1,0xf1,0xfd,0x51 }, { 0xa1,0xf1,0xff,0x71 } },
+		{ 0x810C1C94u, { 0xa1,0xf5,0xf3,0x11 }, { 0xa1,0xf1,0x2e,0x41 } },
+		{ 0x810C1CF6u, { 0xa2,0xf1,0xfd,0x52 }, { 0xa2,0xf1,0xff,0x72 } },
+		{ 0x810C1CFAu, { 0xa2,0xf5,0xf3,0x12 }, { 0xa2,0xf1,0x2e,0x42 } },
+		{ 0x810C1D28u, { 0xa2,0xf1,0xfd,0x52 }, { 0xa2,0xf1,0xff,0x72 } },
+		{ 0x810C1D2Cu, { 0xa2,0xf5,0xf3,0x12 }, { 0xa2,0xf1,0x2e,0x42 } },
+		{ 0x810C1D5Au, { 0xa2,0xf1,0xfd,0x52 }, { 0xa2,0xf1,0xff,0x72 } },
+		{ 0x810C1D5Eu, { 0xa2,0xf5,0xf3,0x12 }, { 0xa2,0xf1,0x2e,0x42 } },
+		{ 0x810C1E90u, { 0xa2,0xf1,0xfd,0x52 }, { 0xa2,0xf1,0xff,0x72 } },
+		{ 0x810C1E94u, { 0xa2,0xf5,0xf3,0x12 }, { 0xa2,0xf1,0x2e,0x42 } },
+		{ 0x80E26BD0u, { 0xa2,0xf1,0xfd,0x52 }, { 0xa2,0xf1,0xff,0x72 } },
+		{ 0x80E26BD4u, { 0xa2,0xf5,0xf3,0x12 }, { 0xa2,0xf1,0x2e,0x42 } },
+		{ 0x80E26C08u, { 0xa2,0xf1,0xfd,0x52 }, { 0xa2,0xf1,0xff,0x72 } },
+		{ 0x80E26C0Cu, { 0xa2,0xf5,0xf3,0x12 }, { 0xa2,0xf1,0x2e,0x42 } },
+		{ 0x80E26C3Cu, { 0xa2,0xf1,0xfd,0x52 }, { 0xa2,0xf1,0xff,0x72 } },
+		{ 0x80E26C40u, { 0xa2,0xf5,0xf3,0x12 }, { 0xa2,0xf1,0x2e,0x42 } },
+		{ 0x80E26CD0u, { 0xa2,0xf1,0xfd,0x52 }, { 0xa2,0xf1,0xff,0x72 } },
+		{ 0x80E26CD4u, { 0xa2,0xf5,0xf3,0x12 }, { 0xa2,0xf1,0x2e,0x42 } },
+		{ 0x80E26D02u, { 0xa2,0xf1,0xfd,0x52 }, { 0xa2,0xf1,0xff,0x72 } },
+		{ 0x80E26D06u, { 0xa2,0xf5,0xf3,0x12 }, { 0xa2,0xf1,0x2e,0x42 } },
+		{ 0x80E26D76u, { 0xa2,0xf1,0xfd,0x52 }, { 0xa2,0xf1,0xff,0x72 } },
+		{ 0x80E26D7Au, { 0xa2,0xf5,0xf3,0x12 }, { 0xa2,0xf1,0x2e,0x42 } },
+	};
+
+	for (size_t i = 0; i < sizeof(fixes) / sizeof(fixes[0]); i++) {
+		volatile uint8_t *p =
+			(volatile uint8_t *)(uintptr_t)fixes[i].addr;
+		int match = 1;
+
+		for (int k = 0; k < 4; k++)
+			if (p[k] != fixes[i].old[k])
+				match = 0;
+		if (!match)
+			continue;
+		for (int k = 0; k < 4; k++)
+			p[k] = fixes[i].newb[k];
+		__builtin___clear_cache((char *)(uintptr_t)fixes[i].addr,
+					(char *)(uintptr_t)(fixes[i].addr + 4));
+	}
+}
+
+static void alias_plan_init(void)
+{
+	static const struct io_alias map[] = {
+		{ 0x817420E0u, 0xE0024000u, IO_ALIAS_E002 + 0x4000 },
+		{ 0x817420F0u, 0xE00F2000u, IO_ALIAS_E00F },
+		{ 0x817420F4u, 0xE0020000u, IO_ALIAS_E002 },
+		{ 0x817420F8u, 0xE0014000u, IO_ALIAS_E001 + 0x4000 },
+		{ 0x817420FCu, 0xE0018000u, IO_ALIAS_E001 + 0x8000 },
+		{ 0x81742100u, 0xE0010000u, IO_ALIAS_E001 },
+		{ 0x817424F0u, 0xE0014078u, IO_ALIAS_E001 + 0x4078 },
+		{ 0x817424F4u, 0xE001407Cu, IO_ALIAS_E001 + 0x407C },
+		{ 0x817424F8u, 0xE0018140u, IO_ALIAS_E001 + 0x8140 },
+		{ 0x817424FCu, 0xE0018144u, IO_ALIAS_E001 + 0x8144 },
+		{ 0x817371F8u, 0xE0762000u, IO_ALIAS_E076 + 0x2000 },
+	};
+	const char *mode = getenv("MOCORD_IO_ALIASES");
+
+	if (!mode || !*mode)
+		mode = "all";
+	alias_plan_n = 0;
+	for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++)
+		if (alias_wanted(mode, i))
+			alias_add(map[i].slot, map[i].old, map[i].alias);
+	if (!strcmp(mode, "none") || !strcmp(mode, "0") ||
+	    !strcmp(mode, "base")) {
+		alias_plan_ready = 1;
+		return;
+	}
+	alias_plan_ready = 1;
+	patch_code_literals();
+	patch_code_immediates();
+	if (strcmp(mode, "noptr"))
+		scan_io_pointers();
+}
+
+/* Fast, signal-safe: put any rewritten pointer globals back on the low
+ * aliases before the next stock thread runs. */
+static void fix_io_pointers(void)
+{
+	if (!alias_plan_ready)
+		return;
+	for (unsigned i = 0; i < alias_plan_n; i++) {
+		volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)
+			alias_plan[i].slot;
+
+		if (*p == alias_plan[i].old)
+			*p = alias_plan[i].alias;
+	}
+}
+
+static void remap_io_pointers(void)
+{
+	const char *mode = getenv("MOCORD_IO_ALIASES");
+	unsigned n = 0, mask = 0;
+
+	if (!alias_plan_ready)
+		alias_plan_init();
+	if (!mode || !*mode)
+		mode = "all";
+	if (strcmp(mode, "none") && strcmp(mode, "0") &&
+	    strcmp(mode, "base") && strcmp(mode, "noptr"))
+		scan_io_pointers();
+	for (unsigned i = 0; i < alias_plan_n; i++) {
+		volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)
+			alias_plan[i].slot;
+
+		if (*p == alias_plan[i].old) {
+			*p = alias_plan[i].alias;
+			n++;
+			mask |= 1u << (i & 31);
+		}
+	}
+	if (n) {
+		printf("  io-aliases[%s]: repointed %u mask=%#x plan=%u\n",
+		       mode, n, mask, alias_plan_n);
+		fflush(stdout);
+	}
+}
+/* MOCORD_LOCK_STACKS=1: pin every stock thread's stack before the protocol
+ * starts.  With the 12 MB CP code pinned, stock's pools live in zram; the
+ * registration burst woke many tasks at once and faulted ~30 stack pages in
+ * 60 ms, draining the GSM DSP's frame queue (dsp assert 0x1c20) and stopping
+ * line 69 for the rest of the boot.  Pin the ~2 MB of stack pages before
+ * power-on so that burst cannot fault. */
+static int lock_stacks_done;
+static void lock_thread_stacks(void)
+{
+	const char *e = getenv("MOCORD_LOCK_STACKS");
+	uint32_t head, t;
+	unsigned nst = 0, nfail = 0;
+	size_t kb = 0;
+	long before;
+
+	if (lock_stacks_done)
+		return;
+	lock_stacks_done = 1;
+	if (!e || !*e || !strcmp(e, "0"))
+		return;
+	before = mem_available_kb();
+	head = *(volatile uint32_t *)0x81731F7Cu;
+	t = head;
+	for (unsigned count = 0; t && count < 300; count++) {
+		const uint32_t *w = (const uint32_t *)(uintptr_t)t;
+		uint32_t lo = w[3] & ~(PG - 1);
+		uint32_t hi = (w[4] + PG) & ~(PG - 1);
+
+		if (lo >= DATA_LO && hi <= 0x83FE0000u && hi > lo &&
+		    hi - lo <= 0x40000u) {
+			if (mlock((void *)(uintptr_t)lo, hi - lo))
+				nfail++;
+			else {
+				nst++;
+				kb += (hi - lo) / 1024;
+			}
+		}
+		t = w[42];
+		if (t == head)
+			break;
+	}
+	printf("  stacklock: locked %u stacks, %zu kB (%u failed), MemAvailable %ld -> %ld kB\n",
+	       nst, kb, nfail, before, mem_available_kb());
+	fflush(stdout);
+}
+
+/* Optional MOCORD_PIN_FILE: lines of "LO HI" hex ranges (pages) to fault in
+ * and mlock before the protocol power-on.  Used to pin the small pool/user
+ * working set that otherwise major-faults in zram during registration. */
+static void pin_pages_file(void)
+{
+	const char *p = getenv("MOCORD_PIN_FILE");
+	FILE *f;
+	char line[128];
+	unsigned nr = 0, nfail = 0;
+	size_t kb = 0;
+	long before;
+
+	if (!p || !*p)
+		return;
+	f = fopen(p, "r");
+	if (!f) {
+		printf("  pinfile: open %s: %s\n", p, strerror(errno));
+		return;
+	}
+	before = mem_available_kb();
+	while (fgets(line, sizeof(line), f)) {
+		uint32_t lo = 0, hi = 0;
+		char *e;
+
+		lo = (uint32_t)strtoul(line, &e, 16);
+		if (e == line)
+			continue;
+		hi = (uint32_t)strtoul(e, &e, 16);
+		lo &= ~(PG - 1);
+		hi = (hi + PG - 1) & ~(PG - 1);
+		if (hi <= lo ||
+		    !((lo >= CODE_VA && hi <= DATA_LO) ||
+		      (lo >= DATA_LO && hi <= 0x83FE0000u) ||
+		      (lo >= 0x88000000u && hi <= 0x88861000u))) {
+			nfail++;
+			continue;
+		}
+		if (mlock((void *)(uintptr_t)lo, hi - lo))
+			nfail++;
+		else {
+			nr++;
+			kb += (hi - lo) / 1024;
+		}
+	}
+	fclose(f);
+	printf("  pinfile: locked %u ranges, %zu kB (%u failed), MemAvailable %ld -> %ld kB\n",
+	       nr, kb, nfail, before, mem_available_kb());
+	fflush(stdout);
+}
+
 static void later_entry(uint32_t arg)
 {
 	uint32_t now = 0;
@@ -7319,6 +8340,7 @@ static void later_entry(uint32_t arg)
 								  now);
 			now = later[i].ms;
 		}
+		remap_io_pointers();
 		if (later[i].prio[0]) {
 			virq_off = 1;
 			printf("> at %u ms: prio %s:%u\n", now,
@@ -7334,16 +8356,31 @@ static void later_entry(uint32_t arg)
 			continue;
 		}
 		if (later[i].at[0]) { /* an AT command line for stock's AT task */
+			while (prod_active || atr.owner != AT_FREE) {
+				((uint32_t (*)(uint32_t))TX_THREAD_SLEEP)(10);
+				deliver_pending();
+			}
 			virq_off = 1;
 			printf("> at %u ms: %s\n", now, later[i].at);
 			fflush(stdout);
 			virq_off = 0;
 			deliver_pending();
 			strcat(later[i].at, "\r");
+			prod_cmd = PC_NONE;
+			prod_llen = 0;
+			prod_blen = 0;
+			prod_done = 0;
+			prod_ok = 0;
+			prod_active = 1;
 			at_select_sim(0);
 			((uint32_t (*)(uint32_t, uint32_t,
 				       const char *))ATC_RECEIVE)(
 				AT_LINK, strlen(later[i].at), later[i].at);
+			for (unsigned w = 0; w < 1000 && !prod_done; w++) {
+				((uint32_t (*)(uint32_t))TX_THREAD_SLEEP)(10);
+				deliver_pending();
+			}
+			prod_active = 0;
 			continue;
 		}
 		/* Wait for the card-0 CSM HPLMN indication before starting
@@ -7354,6 +8391,8 @@ static void later_entry(uint32_t arg)
 		if (later[i].fn == 0x810706EAu) {
 			uint64_t pw0 = rtp_now();
 
+			remap_io_pointers();
+			lock_thread_stacks();
 			while (!prod_hplmn_seen &&
 			       rtp_now() - pw0 < 25000000u)
 				((uint32_t (*)(uint32_t))TX_THREAD_SLEEP)(10);
@@ -7372,8 +8411,17 @@ static void later_entry(uint32_t arg)
 			uintptr_t)(later[i].fn |
 				   1))(later[i].a[0], later[i].a[1],
 				       later[i].a[2], later[i].a[3]);
-		if (later[i].fn == 0x810706EAu)
+		if (later[i].fn == 0x80AE1B56u ||
+		    later[i].fn == 0x810706EAu)
+			remap_io_pointers();
+		if (later[i].fn == 0x810706EAu) {
+			/* Stock debug level 0: its periodic WFNG/SM debug snapshots
+			 * read dozens of high device pages through absolute
+			 * literals, thousands of emulated-I/O faults per run. */
+			*(volatile uint32_t *)0x81790D3Cu = 0;
+			printf("  modem log level -> 0\n");
 			prod_power_done = 1;
+		}
 		virq_off = 1;
 		printf("  %#x returned %#x\n", later[i].fn, r);
 		fflush(stdout);
@@ -7622,6 +8670,13 @@ static int prod_send(int cmd, const char *text)
 
 	if (n + 1 >= sizeof(buf))
 		return 0;
+	/* Serialize with the TCP AT router: stock's AT task is single-channel.
+	 * Wait for any routed client command (including an SMS prompt) to finish
+	 * before injecting the producer's command. */
+	while (prod_active || atr.owner != AT_FREE) {
+		((uint32_t (*)(uint32_t))TX_THREAD_SLEEP)(10);
+		deliver_pending();
+	}
 	memcpy(buf, text, n);
 	buf[n++] = '\r';
 	prod_cmd = cmd;
@@ -7644,7 +8699,7 @@ static int prod_send(int cmd, const char *text)
 	at_select_sim(0);
 	((uint32_t (*)(uint32_t, uint32_t, const char *))ATC_RECEIVE)(AT_LINK,
 								      n, buf);
-	for (unsigned i = 0; i < (cmd == PC_CMGL ? 600u : 300u) &&
+	for (unsigned i = 0; i < (cmd == PC_CMGL ? 3000u : 300u) &&
 			    !prod_done;
 	     i++) {
 		((uint32_t (*)(uint32_t))TX_THREAD_SLEEP)(10);
@@ -7686,6 +8741,7 @@ static void producer_entry(uint32_t arg)
 	while (!prod_power_done)
 		((uint32_t (*)(uint32_t))TX_THREAD_SLEEP)(10);
 	printf("  producer: power-on done\n");
+	remap_io_pointers();
 	fflush(stdout);
 	/* Wait for SIM readiness first, polling quickly so the modem search
 	 * path does not start on a half-initialized SIM.  Give up after 30 s
@@ -7717,7 +8773,13 @@ static void producer_entry(uint32_t arg)
 	 * the AT log even while the inbox poll runs. */
 	prod_send(PC_NONE, "AT+CMGF=0");
 	prod_send(PC_NONE, "AT+CPMS=\"ME\",\"ME\",\"ME\"");
-	prod_send(PC_NONE, "AT+CNMI=2,1,0,1,0");
+	prod_send(PC_NONE, "AT+CNMI=3,1,0,1,0");
+	prod_send(PC_NONE, "AT+CGSMS=0");
+	prod_send(PC_CIMI, "AT+CIMI");
+	{
+		unsigned unreg = 0, last_try = 0;
+		int sms_configured = 0;
+
 	for (;;) {
 		int csq_ok = prod_send(PC_CSQ, "AT+CSQ");
 		int csq_valid = prod_csq_valid;
@@ -7741,6 +8803,31 @@ static void producer_entry(uint32_t arg)
 		cops_name[sizeof(cops_name) - 1] = 0;
 		cpin_ok = prod_send(PC_CPIN, "AT+CPIN?");
 		cfun_ok = prod_send(PC_CFUN, "AT+CFUN?");
+		if (!reg) {
+			unreg++;
+			if (prod_plmn_len == 5 && unreg >= 8 &&
+			    (!last_try || unreg - last_try >= 12)) {
+				char cops[40];
+
+				snprintf(cops, sizeof(cops),
+					 "AT+COPS=4,2,\"%s\",0", prod_plmn);
+				last_try = unreg;
+				printf("  producer: network fallback %s\n",
+				       cops);
+				fflush(stdout);
+				prod_send(PC_NONE, cops);
+			}
+		} else {
+			unreg = 0;
+			last_try = 0;
+		}
+		if (reg && !sms_configured) {
+			prod_send(PC_NONE, "AT+CMGF=0");
+			prod_send(PC_NONE, "AT+CPMS=\"ME\",\"ME\",\"ME\"");
+			prod_send(PC_NONE, "AT+CNMI=3,1,0,1,0");
+			prod_send(PC_NONE, "AT+CGSMS=0");
+			sms_configured = 1;
+		}
 		if (reg && csq_ok && csq_valid) {
 			long v = ((long)rssi - 2) * 5 / 28;
 
@@ -7780,11 +8867,27 @@ static void producer_entry(uint32_t arg)
 			printf("  producer: operator_name \"%s\"\n", op);
 			strcpy(last_op, op);
 		}
-		if (reg && cpin_ok && cfun_ok &&
-		    prod_send(PC_CMGL, "AT+CMGL=4"))
-			prod_publish_sms(prod_buf, prod_blen);
+		{
+			static unsigned sms_polled;
+			static uint64_t sms_last;
+			uint64_t now = rtp_now();
+			int due = !sms_polled || prod_sms_dirty ||
+				  now - sms_last >= 60000000u;
+
+			if (reg && cpin_ok && cfun_ok && due) {
+				sms_last = now;
+				if (prod_send(PC_CMGL, "AT+CMGL=4")) {
+					prod_publish_sms(prod_buf, prod_blen);
+					sms_polled = 1;
+					prod_sms_dirty = 0;
+				} else {
+					sms_last = 0;
+				}
+			}
+		}
 		for (int i = 0; i < 500; i++)
 			((uint32_t (*)(uint32_t))TX_THREAD_SLEEP)(10);
+	}
 	}
 }
 
@@ -8560,7 +9663,7 @@ static void serve_entry(uint32_t arg)
 			}
 		}
 		/* send one waiting AT line, clients in turn */
-		for (int j = 0; j < NCLI && at_route_free(&atr); j++) {
+		for (int j = 0; j < NCLI && at_route_free(&atr) && !prod_active; j++) {
 			int i = (rr + j) % NCLI;
 
 			if (!ready[i])
@@ -8955,6 +10058,13 @@ static const struct {
 	{ "nv_size", h_nv_size, 0 },
 	{ "nv_read", h_nv_read, 0 },
 	{ "nv_write", h_nv_write, 0 },
+	{ "usernv_size", h_usernv_size, 0 },
+	{ "usernv_read", h_usernv_read, 0 },
+	{ "usernv_write", h_usernv_write, 0 },
+	{ "usernv_delete", h_usernv_delete, 0 },
+	{ "nv_api_read", h_nv_api_read, 0 },
+	{ "nv_api_write", h_nv_api_write, 0 },
+	{ "nv_api_delete", h_nv_api_delete, 0 },
 	/* INOI CP NV init 0x80a3ad6a: skip (returning 0 leaves all NV ready
 	 * flags clear and every consumer degrades cleanly; evidence note). */
 	{ "nv_init", h_zero, 0 },
@@ -8997,6 +10107,8 @@ static const struct {
 	{ "srch_iram_eval", h_srch_iram_eval, 0 },
 	{ "flag_set", h_flag_set, 0 },
 	{ "wslp_main", h_wslp_main, 0 },
+	{ "sms_save", h_sms_save, 0 },
+	{ "sms_mewrite", h_sms_mewrite, 0 },
 	{ "wslp_8296", h_wslp_8296, 0 },
 	{ "wslp_83ca", h_wslp_83ca, 0 },
 	{ "wslp_8628", h_wslp_8628, 0 },
@@ -10831,6 +11943,22 @@ static void setup(const char *fake)
 		printf("setup: dma map low=%s wrx=%s i2c=%s\n",
 		       dma_mode_name(low_mode), dma_mode_name(wrx_mode),
 		       dma_mode_name(i2c_mode));
+		/* Low-VA aliases for the GPTA/WCDMA register blocks.  Stock
+		 * reaches them through pointer globals (0x817420e0..), and
+		 * every access through the high 0xE0... VAs traps in
+		 * on_segv; the high_res_timer/WCDMA loops read GPTA status
+		 * thousands of times and turn 4.6 ms DSP deadlines into
+		 * 50 ms stalls.  Map the blocks directly and repoint the
+		 * globals once CP init has set them. */
+		for (size_t bi = 0;
+		     bi < sizeof(io_blocks) / sizeof(io_blocks[0]); bi++)
+			map_fixed(io_blocks[bi].alias, io_blocks[bi].len,
+				  PROT_READ | PROT_WRITE, MAP_SHARED, memfd,
+				  (off_t)io_blocks[bi].phys);
+		printf("setup: low I/O aliases %u blocks (%#x..%#x)\n",
+		       (unsigned)(sizeof(io_blocks) / sizeof(io_blocks[0])),
+		       io_blocks[0].alias,
+		       io_blocks[sizeof(io_blocks) / sizeof(io_blocks[0]) - 1].alias);
 		if (low_mem) {
 			map_fixed(0x80800000u, 0x80A00000u - 0x80800000u,
 				  PROT_READ | PROT_WRITE, MAP_SHARED,
@@ -11022,6 +12150,7 @@ static void setup(const char *fake)
 	install_debug_hooks();
 	install_hw_timer();
 	install_usb_fake();
+	usernv_seed_from_nand();
 	printf("setup: ready\n");
 }
 
@@ -11131,26 +12260,32 @@ static void run(char *cmd)
 				break;
 		if (i == sizeof(impls) / sizeof(impls[0]))
 			die("hook: unknown %s", f[2]);
-		if (n_hooked == 128)
-			die("too many hooks");
-		hooked[n_hooked].at = at;
-		snprintf(hooked[n_hooked].name, sizeof(hooked[0].name),
-			 "%s", f[2]);
-		memcpy(hooked[n_hooked].orig, (void *)(uintptr_t)at, 12);
-		hooked[n_hooked].raw = impls[i].raw;
-		if (impls[i].raw == 2) {
-			hooked[n_hooked].stub = impls[i].fn;
-			hook_arm(at, impls[i].fn);
-		} else if (impls[i].raw == 1) {
-			hooked[n_hooked].stub = impls[i].fn;
-			hook(at, impls[i].fn);
+		if (hook_skipped(f[2])) {
+			printf("  skipped hook %#x as %s (MOCORD_SKIP_HOOKS)\n",
+			       at, f[2]);
 		} else {
-			hooked[n_hooked].stub =
-				make_hook_stub(impls[i].fn);
-			hook(at, hooked[n_hooked].stub);
+			if (n_hooked == 128)
+				die("too many hooks");
+			hooked[n_hooked].at = at;
+			snprintf(hooked[n_hooked].name,
+				 sizeof(hooked[0].name), "%s", f[2]);
+			memcpy(hooked[n_hooked].orig,
+			       (void *)(uintptr_t)at, 12);
+			hooked[n_hooked].raw = impls[i].raw;
+			if (impls[i].raw == 2) {
+				hooked[n_hooked].stub = impls[i].fn;
+				hook_arm(at, impls[i].fn);
+			} else if (impls[i].raw == 1) {
+				hooked[n_hooked].stub = impls[i].fn;
+				hook(at, impls[i].fn);
+			} else {
+				hooked[n_hooked].stub =
+					make_hook_stub(impls[i].fn);
+				hook(at, hooked[n_hooked].stub);
+			}
+			n_hooked++;
+			printf("  hooked %#x as %s\n", at, f[2]);
 		}
-		n_hooked++;
-		printf("  hooked %#x as %s\n", at, f[2]);
 	} else if (n == 3 &&
 		   !strcmp(f[0],
 			   "physsum")) { /* physsum:PHYS:LEN  hash per MiB */
@@ -11401,6 +12536,12 @@ static void lock_memory(void)
 					p++;
 				if (*p != '/' || !ino)
 					continue;
+				/* /dev/mem aliases are PFN mappings, not page cache:
+				 * skip them so the 4 MiB lock budget goes to real libs
+				 * and the trace table. */
+				if (!strncmp(p, "/dev/mem", 8) ||
+				    !strncmp(p, "/dev/zero", 9))
+					continue;
 				if (lo >= CODE_VA && lo < DATA_HI)
 					continue;
 				if (user_map_len && lo >= 0x88000000u &&
@@ -11446,6 +12587,7 @@ static void lock_memory(void)
 		else
 			printf("CP data %#x..%#x locked on fault (MemAvailable %ld kB)\n",
 			       DATA_LO, DATA_HI, mem_available_kb());
+
 		if (e && !strcmp(e, "core"))
 			printf("user image not locked (MOCORD_LOCK=core)\n");
 		else if (user_len) {
@@ -11516,6 +12658,7 @@ static void lock_memory(void)
 			}
 		}
 	}
+	pin_pages_file();
 	printf("lockmem: MemAvailable %ld -> %ld kB\n", before,
 	       mem_available_kb());
 	mem_summary("lockmem");

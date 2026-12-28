@@ -15,7 +15,7 @@
 #include <unistd.h>
 
 #define APP_ID "org.fplinux.messages"
-#define INBOX_READ_BYTES 65536U
+#define INBOX_READ_BYTES 131072U
 #define _(text) gettext(text)
 
 enum command {

@@ -285,6 +285,10 @@ fi
 if [ -r /mnt/card/fplinux-mocord.skip_hooks ]; then
 	export MOCORD_SKIP_HOOKS="$(cat /mnt/card/fplinux-mocord.skip_hooks)"
 fi
+export MOCORD_WSLP_ORIGINAL_AFTER=${MOCORD_WSLP_ORIGINAL_AFTER:-120000}
+if [ -r /mnt/card/fplinux-mocord.wslp_original_after ]; then
+	export MOCORD_WSLP_ORIGINAL_AFTER="$(cat /mnt/card/fplinux-mocord.wslp_original_after)"
+fi
 if [ -r /mnt/card/fplinux-mocord.gptadbg ]; then
 	export MOCORD_GPTADBG="$(cat /mnt/card/fplinux-mocord.gptadbg)"
 fi
@@ -293,6 +297,15 @@ if [ -r /mnt/card/fplinux-mocord.srchdbg ]; then
 fi
 if [ -r /mnt/card/fplinux-mocord.lock ]; then
 	export MOCORD_LOCK="$(cat /mnt/card/fplinux-mocord.lock)"
+fi
+if [ -r /mnt/card/fplinux-mocord.lockstacks ]; then
+	export MOCORD_LOCK_STACKS="$(cat /mnt/card/fplinux-mocord.lockstacks)"
+fi
+if [ -r /mnt/card/fplinux-mocord.pin ]; then
+	export MOCORD_PIN_FILE=/mnt/card/fplinux-mocord.pin
+fi
+if [ -r /mnt/card/fplinux-mocord.aliases ]; then
+	export MOCORD_IO_ALIASES="$(cat /mnt/card/fplinux-mocord.aliases)"
 fi
 export MOCORD_SAMPLE=2000
 # Keep stock's modem init from resetting the MUSB controller and USB PHY
@@ -345,7 +358,12 @@ extra_args_file=/mnt/card/fplinux-mocord.extra
 # small state files in tmpfs.  Persistent SD diagnostics are emitted by the
 # low-priority mocord child (MOCORD_SD_LOG) and never block this RT path or
 # the FIFO watchdog; the stock output is not sent through printk.
-log=/dev/ttyGS0
+if [ -d "$logs" ]; then
+	log="$logs/console.log"
+	: > "$log"
+else
+	log=/dev/ttyGS0
+fi
 state=/tmp/state.log
 kmsg=/tmp/kmsg.log
 diag=/tmp/diag.log
@@ -358,8 +376,11 @@ wdlog=/tmp/mocord-wd.log
 # Freeze diagnostics: log where the main process is, plus /proc/stat,
 # /proc/interrupts and process states every second, both on the card and as a
 # compact line in the mirrored log so the host sees it until the guest stops.
-export MOCORD_WATCHDOG=1
-export MOCORD_WD_KEEP=1
+# The 1 s FIFO-60 watchdog child preempts the FIFO-50 modem thread; on
+# this non-preempting single-core kernel its /proc reads and tty/GSER writes
+# can hold the CPU across a 4.6 ms GSM DSP frame.  Opt-in via card/env now.
+export MOCORD_WATCHDOG="${MOCORD_WATCHDOG:-0}"
+export MOCORD_WD_KEEP="${MOCORD_WD_KEEP:-1}"
 export MOCORD_WD_LOG="$wdlog"
 
 diag() {
@@ -460,7 +481,13 @@ set -- "$@" lockmem
 # a blocking ThreadX byte-heap alloc on the System Timer Thread and asserted.
 # Park the MTA tasks (not the ATC/AT path) as the sibling does for T_CM/T_DIAG.
 set -- "$@" \
-	park:MS_MTA_RECV park:MTA+Task+ park:MTA_READER+Task+ \
+	park:MS_MTA_RECV park:MTA+Task+ park:MTA_READER+Task+
+if [ -r /mnt/card/fplinux-mocord.parks ]; then
+	while IFS= read -r _park; do
+		[ -n "$_park" ] && set -- "$@" "park:$_park"
+	done < /mnt/card/fplinux-mocord.parks
+fi
+set -- "$@" \
 	hook:0x80ae14ea:zero \
 	hook:0x80aa2e14:zero \
 	hook:0x80cdb1d6:cm_diag \
@@ -471,7 +498,16 @@ set -- "$@" \
 	hook:0x80d90dc6:m_dc6 \
 	hook:0x80c941ec:iram_req \
 	hook:0x80bf86c2:wslp_main \
-	hook:0x80c925e2:flag_set
+	hook:0x80c925e2:flag_set \
+	hook:0x81180a2c:sms_save \
+	hook:0x81180770:sms_mewrite \
+	hook:0x80a39da4:nv_api_read \
+	hook:0x80a39db4:nv_api_write \
+	hook:0x80a39dc4:nv_api_delete \
+	hook:0x80aa4280:usernv_size \
+	hook:0x80aa42d8:usernv_read \
+	hook:0x80aa433c:usernv_write \
+	hook:0x80aa43a2:usernv_delete
 if [ "$MOCORD_SIMTRACE" != 0 ]; then
 	set -- "$@" \
 		hook:0x80a0ccd2:simtr_ccd2 \
@@ -570,7 +606,11 @@ ui_waiter() {
 	return 0
 }
 (
-	ui_waiter
+	if [ -f /mnt/card/fplinux-mocord.hold_ui ]; then
+		while :; do sleep 3600; done
+	else
+		ui_waiter
+	fi
 	for svc in fplinux-input fplinux-brightness fplinux-session; do
 		if [ -x "/etc/init.d/$svc" ]; then
 			rc-service "$svc" start >> /tmp/mocord-ui.log 2>&1 || :
