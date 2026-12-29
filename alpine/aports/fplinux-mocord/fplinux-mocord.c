@@ -9011,8 +9011,12 @@ static void producer_entry(uint32_t arg)
 			static unsigned sms_polled;
 			static uint64_t sms_last;
 			uint64_t now = rtp_now();
+			/* The CP's +CNMI readback disables +CMTI, so poll
+			 * CMGL frequently enough for prompt app reload and
+			 * notifications.  The producer loop sleeps 5 s
+			 * between samples anyway. */
 			int due = !sms_polled || prod_sms_dirty ||
-				  now - sms_last >= 60000000u;
+				  now - sms_last >= 5000000u;
 
 			if (reg && cpin_ok && cfun_ok && due) {
 				sms_last = now;
