@@ -2330,6 +2330,27 @@ static volatile sig_atomic_t in_segv, segv_read_armed;
 static sigjmp_buf segv_read_jb;
 static unsigned lowvec_log_n;
 
+/* MOCORD_CODE_PROF=1: protect CP code PROT_NONE and record each page the
+ * first time it is touched, then restore that page to R|X.  The bitmap is
+ * written to /tmp/code-touched.bin (one byte per 4 KiB code page) so a
+ * working boot can be turned into a smaller CP-code lock list. */
+static int code_prof;
+static uint8_t code_prof_seen[4096];
+static uint8_t code_prof_protected[4096];
+static unsigned code_prof_count;
+static uint32_t code_prof_end;
+
+static void code_prof_dump(void)
+{
+	int fd = open("/tmp/code-touched.bin", O_WRONLY | O_CREAT | O_TRUNC,
+		      0644);
+
+	if (fd < 0)
+		return;
+	(void)write(fd, code_prof_seen, sizeof(code_prof_seen));
+	close(fd);
+}
+
 static void on_segv(int sig, siginfo_t *si, void *ctx)
 {
 	mcontext_t *mc = &((ucontext_t *)ctx)->uc_mcontext;
@@ -2431,6 +2452,38 @@ static void on_segv(int sig, siginfo_t *si, void *ctx)
 		mc->arm_pc = IRAM_ALIAS + fa;
 		in_segv = 0;
 		return;
+	}
+	if (code_prof) {
+		uint32_t page = fa & ~(PG - 1);
+		uint32_t idx = (page >= CODE_VA && page < code_prof_end) ?
+				       (page - CODE_VA) / PG : sizeof(code_prof_seen);
+
+		if (idx >= sizeof(code_prof_seen) || !code_prof_protected[idx]) {
+			/* ARM execute permission faults may report si_addr = 0;
+			 * fall back to the faulting instruction's page. */
+			uint32_t cp = ((uint32_t)mc->arm_pc & ~1u) & ~(PG - 1);
+
+			if (cp >= CODE_VA && cp < code_prof_end) {
+				page = cp;
+				idx = (page - CODE_VA) / PG;
+			} else {
+				idx = sizeof(code_prof_seen);
+			}
+		}
+		if (idx < sizeof(code_prof_seen) && code_prof_protected[idx]) {
+			code_prof_protected[idx] = 0;
+			if (!code_prof_seen[idx]) {
+				code_prof_seen[idx] = 1;
+				if ((++code_prof_count & 63u) == 0)
+					code_prof_dump();
+			}
+			if (mprotect((void *)(uintptr_t)page, PG,
+				     PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
+				in_segv = 0;
+				return;
+			}
+			code_prof_protected[idx] = 1;
+		}
 	}
 	if (fa < 0x2000 || fa >= 0xC0000000u ||
 	    (fa >= 0x20000 && fa < 0x20000000u)) {
@@ -8862,7 +8915,11 @@ static void producer_entry(uint32_t arg)
 		int sms_configured = 0;
 
 	for (;;) {
-		int csq_ok = prod_send(PC_CSQ, "AT+CSQ");
+		int csq_ok;
+
+		if (code_prof)
+			code_prof_dump();
+		csq_ok = prod_send(PC_CSQ, "AT+CSQ");
 		int csq_valid = prod_csq_valid;
 		unsigned rssi = prod_csq_rssi;
 		int creg_ok = prod_send(PC_CREG, "AT+CREG?");
@@ -12570,14 +12627,16 @@ static void run(char *cmd)
  * from SD and the DSP asserted.  Default MOCORD_PREFAULT=1 therefore touches
  * all CP code right after locking while its verified page cache is warm, so
  * every CP code page is resident and unevictable before the CP starts.
- * MOCORD_LOCK=code is the INOI default: only CP code is prefaulted/locked;
- * CP data, user.bin and pools stay pageable.  "core" also locks CP data on
- * fault, "pin" locks only the pin file, "0" turns everything off, "all"
- * uses mlockall, and "1" also pins the user image on fault.  Run-94
- * OOM-killed mocord when the whole image and ~17 MB of unevictable pages
- * coexisted on the 47 MB guest.  Our own image/libraries are locked per VMA
- * in the non-pin modes so the fault/signal handler never faults while the
- * CP runs.
+ * MOCORD_LOCK=code locks and prefaults all CP code; CP data, user.bin and
+ * pools stay pageable.  "hot" still prefaults CP code but only locks the
+ * pages listed in the boot pinfile (the profiled hot CP-code pages plus the
+ * user/pool working set), leaving the rest of CP code pageable.  "core" also
+ * locks CP data on fault, "pin" locks only the pin file, "0" turns
+ * everything off, "all" uses mlockall, and "1" also pins the user image on
+ * fault.  Run-94 OOM-killed mocord when the whole image and ~17 MB of
+ * unevictable pages coexisted on the 47 MB guest.  Our own image/libraries
+ * are locked per VMA in the non-pin modes so the fault/signal handler never
+ * faults while the CP runs.
  */
 static void lock_memory(void)
 {
@@ -12663,7 +12722,9 @@ static void lock_memory(void)
 		 * is DATA_LO..DATA_HI.  Mark both ONFAULT; none of these pages
 		 * are prefaulted by the lazy mapping, only hook/patch pages
 		 * and copied rw.bin pages are resident now. */
-		if (syscall(SYS_mlock2, CODE_VA,
+		if (e && !strcmp(e, "hot"))
+			printf("CP code not locked whole (MOCORD_LOCK=hot; pinfile only)\n");
+		else if (syscall(SYS_mlock2, CODE_VA,
 			    code_map_len ? code_map_len : DATA_LO - CODE_VA,
 			    1 /* MLOCK_ONFAULT */))
 			printf("mlock2 CP code %#x+%zu: %s\n", CODE_VA,
@@ -12676,8 +12737,8 @@ static void lock_memory(void)
 			       (size_t)(code_map_len ? code_map_len :
 						      DATA_LO - CODE_VA),
 			       mem_available_kb());
-		if (e && !strcmp(e, "code"))
-			printf("CP data not locked (MOCORD_LOCK=code)\n");
+		if (e && (!strcmp(e, "code") || !strcmp(e, "hot")))
+			printf("CP data not locked (MOCORD_LOCK=%s)\n", e);
 		else if (syscall(SYS_mlock2, DATA_LO, DATA_HI - DATA_LO,
 			    1 /* MLOCK_ONFAULT */))
 			printf("mlock2 CP data %#x..%#x: %s\n", DATA_LO,
@@ -12686,7 +12747,8 @@ static void lock_memory(void)
 			printf("CP data %#x..%#x locked on fault (MemAvailable %ld kB)\n",
 			       DATA_LO, DATA_HI, mem_available_kb());
 
-		if (e && (!strcmp(e, "core") || !strcmp(e, "code")))
+		if (e && (!strcmp(e, "core") || !strcmp(e, "code") ||
+			  !strcmp(e, "hot")))
 			printf("user image not locked (MOCORD_LOCK=%s)\n", e);
 		else if (user_len) {
 			if (syscall(SYS_mlock2, 0x88000000u, user_map_len,
@@ -12757,6 +12819,23 @@ static void lock_memory(void)
 		}
 	}
 	pin_pages_file();
+	e = getenv("MOCORD_CODE_PROF");
+	if (e && strcmp(e, "0")) {
+		size_t cl = code_map_len ? code_map_len :
+						   DATA_LO - CODE_VA;
+
+		code_prof_end = CODE_VA + (uint32_t)cl;
+		if (cl / PG <= sizeof(code_prof_protected))
+			memset(code_prof_protected, 1, cl / PG);
+		code_prof_dump();
+		code_prof = 1;
+		if (mprotect((void *)(uintptr_t)CODE_VA, cl,
+			     PROT_NONE) != 0)
+			printf("codeprof: mprotect: %s\n", strerror(errno));
+		else
+			printf("codeprof: tracking %zu CP code pages\n",
+			       cl / PG);
+	}
 	printf("lockmem: MemAvailable %ld -> %ld kB\n", before,
 	       mem_available_kb());
 	mem_summary("lockmem");

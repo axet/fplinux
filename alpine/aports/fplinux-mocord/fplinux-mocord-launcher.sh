@@ -217,12 +217,13 @@ echo 1 > /proc/sys/kernel/softlockup_all_cpu_backtrace 2>/dev/null || :
 # faults took milliseconds and made the GSM DSP assert dspintisr.c:0x24b /
 # 0x1c20/0x1c61.  MLOCK_ONFAULT marks the CP code and prefaults the 12 MB CP
 # code while the verified page cache is warm, so layer 1 never takes a cold
-# code fault.  Default INOI recipe is MOCORD_LOCK=code: CP code plus the small
-# boot hotpage pinfile; CP data, user.bin and the stock memory pools stay
-# pageable.  "core" also pins CP data on fault, "1" also locks the user image
-# on fault, "pin" locks only the pin file, "0" turns locking/prefault off,
-# "all" uses mlockall.
-export MOCORD_LOCK=${MOCORD_LOCK:-code}
+# code fault.  Default INOI recipe is MOCORD_LOCK=hot: CP code is prefaulted
+# but only the profiled hot CP-code pages and boot hotpages in the pinfile
+# are mlocked; CP data, user.bin and the stock memory pools stay pageable.
+# "code" locks the whole CP code range; "core" also pins CP data on fault,
+# "1" also locks the user image on fault, "pin" locks only the pin file,
+# "0" turns locking/prefault off, "all" uses mlockall.
+export MOCORD_LOCK=${MOCORD_LOCK:-hot}
 export MOCORD_PREFAULT=${MOCORD_PREFAULT:-1}
 # Prefault the user image before the CP starts (almost free: the image is
 # already in page cache from verification, so this only warms page tables and
@@ -237,6 +238,9 @@ export MOCORD_RTPROF=${MOCORD_RTPROF:-1}
 # became resident.  The 72 MB scan costs several ms on this single-core phone,
 # so keep it off by default.
 export MOCORD_FAULTPROF=${MOCORD_FAULTPROF:-0}
+if [ -r /mnt/card/fplinux-mocord.code_prof ]; then
+	export MOCORD_CODE_PROF="$(cat /mnt/card/fplinux-mocord.code_prof)"
+fi
 # Run-80: the sibling's SCHED_FIFO 50 fixed DSP deadline asserts on its
 # PREEMPT_RT kernel (docs/lte.md, handoff.md); INOI had forced this to 0.
 # The stock GSM DSP expects its frame every 4.6 ms and run-79 still showed
