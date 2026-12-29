@@ -311,6 +311,7 @@ static void test_service_and_sync(const char *root)
 	char bad_inbox[600];
 	char store_dir[600];
 	char fresh_dir[600];
+	char partial_dir[600];
 	char buffer[65536];
 	struct fplinux_sms_message messages[6];
 	struct fplinux_sms_message extended[7];
@@ -325,6 +326,7 @@ static void test_service_and_sync(const char *root)
 	snprintf(bad_inbox, sizeof(bad_inbox), "%s/bad-inbox", root);
 	snprintf(store_dir, sizeof(store_dir), "%s/store", root);
 	snprintf(fresh_dir, sizeof(fresh_dir), "%s/fresh", root);
+	snprintf(partial_dir, sizeof(partial_dir), "%s/partial", root);
 
 	messages[0] = sample_message(1, 0, "+111", "2026-12-28 10:00:00",
 				     "one");
@@ -452,6 +454,46 @@ static void test_service_and_sync(const char *root)
 				       &merged));
 	assert(merged.count == 6);
 	fplinux_sms_record_list_free(&merged);
+
+	{
+		struct fplinux_sms_message partial;
+		char partial_id[FPLINUX_SMS_ID_BYTES];
+
+		partial = sample_message(50, 0, "+555",
+					 "2026-12-28 10:04:00", "part one ");
+		(void)encode_messages(&partial, 1, buffer, sizeof(buffer));
+		write_text_file(inbox_path, buffer);
+		assert(fplinux_sms_store_sync(partial_dir, inbox_path) == 1);
+		assert(count_suffix(partial_dir, ".toml") == 1);
+		assert(fplinux_sms_store_load(partial_dir, &store));
+		assert(store.count == 1);
+		assert(!strcmp(store.items[0].text, "part one "));
+		snprintf(partial_id, sizeof(partial_id), "%s", store.items[0].id);
+		store.items[0].read = true;
+		assert(fplinux_sms_record_save(partial_dir, &store.items[0]));
+		fplinux_sms_record_list_free(&store);
+
+		partial = sample_message(50, 0, "+555",
+					 "2026-12-28 10:04:00",
+					 "part one part two");
+		(void)encode_messages(&partial, 1, buffer, sizeof(buffer));
+		write_text_file(inbox_path, buffer);
+		assert(fplinux_sms_store_sync(partial_dir, inbox_path) == 0);
+		assert(count_suffix(partial_dir, ".toml") == 1);
+		assert(fplinux_sms_store_load(partial_dir, &store));
+		assert(store.count == 1);
+		assert(!strcmp(store.items[0].id, partial_id));
+		assert(!strcmp(store.items[0].text, "part one part two"));
+		assert(store.items[0].read);
+		fplinux_sms_record_list_free(&store);
+		assert(fplinux_sms_load_merged(partial_dir, inbox_path,
+					       &merged));
+		assert(merged.count == 1);
+		assert(!strcmp(merged.items[0].id, partial_id));
+		assert(!strcmp(merged.items[0].text, "part one part two"));
+		assert(merged.items[0].read);
+		fplinux_sms_record_list_free(&merged);
+	}
 
 	write_text_file(bad_inbox, "not an inbox\n");
 	assert(!fplinux_sms_service_load(bad_inbox, &service));

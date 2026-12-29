@@ -2031,26 +2031,31 @@ bool fplinux_sms_service_load(const char *path,
 	return true;
 }
 
-static bool record_same_content(const struct fplinux_sms_record *a,
+static bool record_same_message(const struct fplinux_sms_record *a,
 				const struct fplinux_sms_record *b)
 {
-	return a->direction == b->direction &&
-	       !strcmp(a->address, b->address) &&
-	       !strcmp(a->timestamp, b->timestamp) &&
-	       !strcmp(a->text, b->text);
+	if (a->direction != b->direction ||
+	    strcmp(a->address, b->address) ||
+	    strcmp(a->timestamp, b->timestamp))
+		return false;
+	if (!strcmp(a->text, b->text))
+		return true;
+	/* A multipart message can be published as part 1 first and later as
+	 * the combined message; both carry part 1's CP index and timestamp. */
+	return a->cp_index > 0 && a->cp_index == b->cp_index;
 }
 
-static bool match_used_record(const struct fplinux_sms_record_list *list,
-			      bool *used,
-			      const struct fplinux_sms_record *record)
+static ssize_t match_used_record(const struct fplinux_sms_record_list *list,
+				 bool *used,
+				 const struct fplinux_sms_record *record)
 {
 	for (size_t i = 0; i < list->count; i++) {
-		if (used[i] || !record_same_content(&list->items[i], record))
+		if (used[i] || !record_same_message(&list->items[i], record))
 			continue;
 		used[i] = true;
-		return true;
+		return (ssize_t)i;
 	}
-	return false;
+	return -1;
 }
 
 bool fplinux_sms_load_merged(const char *dir, const char *service_path,
@@ -2077,19 +2082,32 @@ bool fplinux_sms_load_merged(const char *dir, const char *service_path,
 	used = calloc(store.count ? store.count : 1, sizeof(*used));
 	if (!used)
 		goto done;
-	for (size_t i = 0; i < store.count; i++) {
-		if (store.items[i].deleted)
-			continue;
-		if (!record_list_append(list, &store.items[i]))
-			goto done;
-	}
 	for (size_t i = 0; i < service.count; i++) {
 		struct fplinux_sms_record record = service.items[i];
+		ssize_t matched = match_used_record(&store, used, &record);
 
-		if (match_used_record(&store, used, &record))
-			continue;
-		record_make_id_unique(&record, &store, list);
+		if (matched >= 0) {
+			const struct fplinux_sms_record *stored =
+				&store.items[matched];
+
+			if (stored->deleted)
+				continue;
+			/* Prefer the complete service text but keep the stored
+			 * id and local read/deleted state. */
+			snprintf(record.id, sizeof(record.id), "%s",
+				 stored->id);
+			record.read = stored->read;
+			record.deleted = false;
+		} else {
+			record_make_id_unique(&record, &store, list);
+		}
 		if (!record_list_append(list, &record))
+			goto done;
+	}
+	for (size_t i = 0; i < store.count; i++) {
+		if (used[i] || store.items[i].deleted)
+			continue;
+		if (!record_list_append(list, &store.items[i]))
 			goto done;
 	}
 	if (list->count > 1)
@@ -2138,9 +2156,30 @@ int fplinux_sms_store_sync(const char *dir, const char *service_path)
 	for (size_t i = 0; i < service.count; i++) {
 		const struct fplinux_sms_record *source = &service.items[i];
 		struct fplinux_sms_record record;
+		ssize_t matched = match_used_record(&store, used, source);
+		bool text_changed = false;
 
-		if (match_used_record(&store, used, source))
+		if (matched >= 0) {
+			struct fplinux_sms_record *stored =
+				&store.items[matched];
+
+			if (stored->deleted)
+				continue;
+			text_changed = strcmp(stored->text, source->text) != 0;
+			if (!text_changed)
+				continue;
+			/* Complete a multipart message in place, preserving the
+			 * stored id and local read state. */
+			record = *source;
+			snprintf(record.id, sizeof(record.id), "%s",
+				 stored->id);
+			record.read = stored->read;
+			record.deleted = stored->deleted;
+			if (!fplinux_sms_record_save(dir, &record))
+				goto done;
+			*stored = record;
 			continue;
+		}
 		record = *source;
 		record_make_id_unique(&record, &store, &added);
 		if (!fplinux_sms_record_save(dir, &record))

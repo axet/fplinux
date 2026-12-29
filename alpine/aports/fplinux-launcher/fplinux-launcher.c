@@ -171,6 +171,7 @@ struct launcher {
 	char sms_sender[FPLINUX_SMS_ADDRESS_BYTES];
 	char sms_text[FPLINUX_SMS_TEXT_BYTES];
 	char sms_preview[256];
+	char sms_latest_id[FPLINUX_SMS_ID_BYTES];
 	lv_timer_t *reload_timer;
 	lv_timer_t *clock_timer;
 	bool session_known;
@@ -2211,7 +2212,7 @@ static void check_sms_inbox(struct launcher *launcher, bool initial)
 	struct fplinux_sms_record_list list;
 	const struct fplinux_sms_record *latest = NULL;
 	unsigned int inbound = 0, unread = 0;
-	bool new_message;
+	bool new_message, latest_changed;
 
 	fplinux_sms_record_list_init(&list);
 	if (!fplinux_sms_service_load(FPLINUX_SMS_SERVICE_PATH, &list)) {
@@ -2235,9 +2236,14 @@ static void check_sms_inbox(struct launcher *launcher, bool initial)
 	new_message = !initial && launcher->sms_baseline &&
 		      (unread > launcher->sms_unread ||
 		       inbound > launcher->sms_inbound);
+	latest_changed =
+		launcher->sms_baseline &&
+		strcmp(latest ? latest->id : "", launcher->sms_latest_id) != 0;
 	launcher->sms_baseline = true;
 	launcher->sms_inbound = inbound;
 	launcher->sms_unread = unread;
+	snprintf(launcher->sms_latest_id, sizeof(launcher->sms_latest_id),
+		 "%s", latest ? latest->id : "");
 	if (new_message) {
 		build_sms_preview(launcher, latest ? latest->address : "",
 				  latest ? latest->text : "");
@@ -2254,6 +2260,13 @@ static void check_sms_inbox(struct launcher *launcher, bool initial)
 				notify_new_message(launcher);
 			}
 		}
+	} else if (latest_changed && latest) {
+		build_sms_preview(launcher, latest->address, latest->text);
+		if (launcher->notice_alert &&
+		    launcher->alert_notice ==
+			    FPLINUX_LAUNCHER_NOTICE_NEW_MESSAGE)
+			fplinux_ui_alert_set_text(launcher->notice_alert,
+						  launcher->sms_preview);
 	}
 	fplinux_sms_record_list_free(&list);
 }
