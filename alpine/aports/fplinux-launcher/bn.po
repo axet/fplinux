@@ -100,6 +100,12 @@ msgstr "চার্জ প্রায় শেষ"
 msgid "Connect the charger now."
 msgstr "এখনই চার্জার লাগান।"
 
+msgid "New message"
+msgstr "নতুন বার্তা"
+
+msgid "Open Messages to read it."
+msgstr "পড়তে Messages খুলুন।"
+
 msgid "Action failed"
 msgstr "কাজটি করা যায়নি"
 

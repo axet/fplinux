@@ -2,6 +2,8 @@
 #define _GNU_SOURCE
 #include "clock-face.h"
 #include "fplinux-cli.h"
+#include "fplinux-sms.h"
+#include "fplinux-utf8.h"
 #include "fplinux-ui-locale.h"
 #include "fplinux-ui-menu.h"
 #include "fplinux-ui-profile.h"
@@ -158,6 +160,17 @@ struct launcher {
 	const char *desktop_dir;
 	int inotify_fd;
 	bool watching;
+	int sms_fd;
+	int sms_wd;
+	int sms_run_wd;
+	bool sms_baseline;
+	unsigned int sms_inbound;
+	unsigned int sms_unread;
+	bool sms_check_pending;
+	bool sms_notify_pending;
+	char sms_sender[FPLINUX_SMS_ADDRESS_BYTES];
+	char sms_text[FPLINUX_SMS_TEXT_BYTES];
+	char sms_preview[256];
 	lv_timer_t *reload_timer;
 	lv_timer_t *clock_timer;
 	bool session_known;
@@ -1397,6 +1410,7 @@ notice_kind(enum fplinux_launcher_notice notice)
 	case FPLINUX_LAUNCHER_NOTICE_BATTERY_CRITICAL:
 	case FPLINUX_LAUNCHER_NOTICE_FAILED:
 		return FPLINUX_UI_ALERT_ERROR;
+	case FPLINUX_LAUNCHER_NOTICE_NEW_MESSAGE:
 	default:
 		return FPLINUX_UI_ALERT_INFO;
 	}
@@ -1526,6 +1540,8 @@ static void notice_closed(struct fplinux_ui *ui,
 		dismiss_battery_notice(launcher);
 	else if (notice == launcher->notice)
 		launcher->notice = FPLINUX_LAUNCHER_NOTICE_NONE;
+	if (notice == FPLINUX_LAUNCHER_NOTICE_NEW_MESSAGE)
+		launcher->sms_preview[0] = '\0';
 	render(launcher);
 }
 
@@ -1605,14 +1621,17 @@ static void show_notice(struct launcher *launcher)
 		.type = FPLINUX_UI_COMMAND_BACK,
 		.label = _("Close"),
 	};
+	const char *body = _(fplinux_launcher_notice_body(notice));
 
 	if (notice == FPLINUX_LAUNCHER_NOTICE_NONE || launcher->notice_alert ||
 	    !parent || fplinux_ui_current(launcher->ui) != parent)
 		return;
+	if (notice == FPLINUX_LAUNCHER_NOTICE_NEW_MESSAGE &&
+	    launcher->sms_preview[0])
+		body = launcher->sms_preview;
 	launcher->notice_alert = fplinux_ui_alert_new(
 		launcher->ui, notice_kind(notice),
-		_(fplinux_launcher_notice_title(notice)),
-		_(fplinux_launcher_notice_body(notice)), 0);
+		_(fplinux_launcher_notice_title(notice)), body, 0);
 	if (!launcher->notice_alert)
 		return;
 	launcher->notice_parent = parent;
@@ -2121,6 +2140,200 @@ static bool update_paused(struct launcher *launcher)
 	return true;
 }
 
+static void append_sms_preview(char *out, size_t capacity, size_t *used,
+			       const char *text)
+{
+	const unsigned char *cursor = (const unsigned char *)text;
+	const unsigned char *end = cursor + strlen(text);
+
+	while (cursor < end) {
+		const unsigned char *next = cursor;
+		uint32_t scalar;
+
+		if (!fplinux_utf8_next(&next, end, &scalar)) {
+			next = cursor + 1;
+			scalar = *cursor;
+		}
+		size_t count = (size_t)(next - cursor);
+
+		if (*used + count >= capacity)
+			break;
+		if (scalar < 0x20 || scalar == 0x7f) {
+			out[(*used)++] = ' ';
+		} else {
+			memcpy(out + *used, cursor, count);
+			*used += count;
+		}
+		cursor = next;
+	}
+	out[*used] = '\0';
+}
+
+static void build_sms_preview(struct launcher *launcher, const char *sender,
+			      const char *text)
+{
+	size_t used = 0;
+
+	launcher->sms_preview[0] = '\0';
+	if (sender && sender[0]) {
+		append_sms_preview(launcher->sms_preview,
+				   sizeof(launcher->sms_preview), &used, sender);
+		if (text && text[0] && used + 2 < sizeof(launcher->sms_preview)) {
+			launcher->sms_preview[used++] = ':';
+			launcher->sms_preview[used++] = ' ';
+			launcher->sms_preview[used] = '\0';
+		}
+	}
+	if (text && text[0])
+		append_sms_preview(launcher->sms_preview,
+				   sizeof(launcher->sms_preview), &used, text);
+}
+
+static void notify_new_message(struct launcher *launcher)
+{
+	const char *fallback = _(fplinux_launcher_notice_body(
+		FPLINUX_LAUNCHER_NOTICE_NEW_MESSAGE));
+
+	if (launcher->notice_alert &&
+	    launcher->alert_notice == FPLINUX_LAUNCHER_NOTICE_NEW_MESSAGE) {
+		fplinux_ui_alert_set_text(launcher->notice_alert,
+					  launcher->sms_preview[0] ?
+						  launcher->sms_preview :
+						  fallback);
+	} else {
+		launcher->notice = FPLINUX_LAUNCHER_NOTICE_NEW_MESSAGE;
+	}
+	render(launcher);
+}
+
+static void check_sms_inbox(struct launcher *launcher, bool initial)
+{
+	struct fplinux_sms_record_list list;
+	const struct fplinux_sms_record *latest = NULL;
+	unsigned int inbound = 0, unread = 0;
+	bool new_message;
+
+	fplinux_sms_record_list_init(&list);
+	if (!fplinux_sms_service_load(FPLINUX_SMS_SERVICE_PATH, &list)) {
+		fplinux_sms_record_list_free(&list);
+		return;
+	}
+	for (size_t i = 0; i < list.count; i++) {
+		const struct fplinux_sms_record *record = &list.items[i];
+
+		if (record->direction != FPLINUX_SMS_INBOUND)
+			continue;
+		inbound++;
+		if (!record->read)
+			unread++;
+		if (!latest ||
+		    strcmp(record->timestamp, latest->timestamp) > 0 ||
+		    (!strcmp(record->timestamp, latest->timestamp) &&
+		     strcmp(record->id, latest->id) > 0))
+			latest = record;
+	}
+	new_message = !initial && launcher->sms_baseline &&
+		      (unread > launcher->sms_unread ||
+		       inbound > launcher->sms_inbound);
+	launcher->sms_baseline = true;
+	launcher->sms_inbound = inbound;
+	launcher->sms_unread = unread;
+	if (new_message) {
+		build_sms_preview(launcher, latest ? latest->address : "",
+				  latest ? latest->text : "");
+		launcher->sms_notify_pending = true;
+		if (!launcher->sms_check_pending) {
+			struct fplinux_ui_session_message request = {
+				.type = FPLINUX_UI_SESSION_TASKS,
+			};
+
+			if (fplinux_ui_send(launcher->ui, &request)) {
+				launcher->sms_check_pending = true;
+			} else {
+				launcher->sms_notify_pending = false;
+				notify_new_message(launcher);
+			}
+		}
+	}
+	fplinux_sms_record_list_free(&list);
+}
+
+static void sms_tasks_received(struct launcher *launcher,
+			       const struct fplinux_ui_session_message *message)
+{
+	bool running = false;
+
+	if (!launcher->sms_check_pending ||
+	    message->type != FPLINUX_UI_SESSION_TASKS || !message->has_tasks)
+		return;
+	launcher->sms_check_pending = false;
+	if (!launcher->sms_notify_pending)
+		return;
+	for (size_t i = 0; i < launcher->tasks.count; i++) {
+		const struct fplinux_ui_session_task *task =
+			&launcher->tasks.tasks[i];
+
+		if (!strcmp(task->app_id, "org.fplinux.messages") &&
+		    task->lifecycle != FPLINUX_UI_SESSION_CLOSING) {
+			running = true;
+			break;
+		}
+	}
+	launcher->sms_notify_pending = false;
+	if (!running)
+		notify_new_message(launcher);
+}
+
+static void watch_sms_directory(struct launcher *launcher)
+{
+	if (launcher->sms_fd < 0 || launcher->sms_wd >= 0)
+		return;
+	launcher->sms_wd = inotify_add_watch(
+		launcher->sms_fd, "/run/fplinux-sms",
+		IN_CREATE | IN_CLOSE_WRITE | IN_MOVED_TO);
+	if (launcher->sms_wd >= 0 && launcher->sms_run_wd >= 0) {
+		inotify_rm_watch(launcher->sms_fd, launcher->sms_run_wd);
+		launcher->sms_run_wd = -1;
+	}
+}
+
+static void sms_changed(struct fplinux_ui *ui, int fd, short events,
+			void *context)
+{
+	struct launcher *launcher = context;
+	char buffer[4096];
+	bool inbox = false, created = false;
+
+	(void)ui;
+	if (!(events & POLLIN) || fd != launcher->sms_fd)
+		return;
+	for (;;) {
+		ssize_t count = read(fd, buffer, sizeof(buffer));
+
+		if (count < 0 && errno == EINTR)
+			continue;
+		if (count <= 0)
+			break;
+		for (char *p = buffer; p < buffer + count;) {
+			struct inotify_event *event = (struct inotify_event *)p;
+
+			if (event->wd == launcher->sms_wd) {
+				if (!event->len || !event->name[0] ||
+				    !strcmp(event->name, "inbox"))
+					inbox = true;
+			} else if (event->wd == launcher->sms_run_wd &&
+				   event->len &&
+				   !strcmp(event->name, "fplinux-sms")) {
+				watch_sms_directory(launcher);
+				created = true;
+			}
+			p += sizeof(*event) + event->len;
+		}
+	}
+	if (inbox || created)
+		check_sms_inbox(launcher, false);
+}
+
 /*
  * Unlock hints follow the manager's current reason. Other notices are raised
  * when the reason changes to their code from the previous non-hint reason and
@@ -2300,6 +2513,7 @@ static void ui_event(struct fplinux_ui *ui,
 			   standby_home_available(launcher))) {
 		return;
 	} else if (fplinux_launcher_tasks_receive(&launcher->tasks, message)) {
+		sms_tasks_received(launcher, message);
 		return;
 	} else if (message->type == FPLINUX_UI_SESSION_ACTIVE) {
 		receive_active(launcher, message);
@@ -2507,6 +2721,9 @@ int main(int argc, char **argv)
 	};
 	struct launcher launcher = {
 		.inotify_fd = -1,
+		.sms_fd = -1,
+		.sms_wd = -1,
+		.sms_run_wd = -1,
 		.view = FPLINUX_LAUNCHER_VIEW_HOME,
 		.reported_view = FPLINUX_LAUNCHER_VIEW_HOME,
 		.visible = true,
@@ -2598,10 +2815,27 @@ int main(int argc, char **argv)
 			goto done;
 		}
 	}
+	launcher.sms_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+	if (launcher.sms_fd >= 0) {
+		watch_sms_directory(&launcher);
+		if (launcher.sms_wd < 0 && launcher.sms_run_wd < 0)
+			launcher.sms_run_wd = inotify_add_watch(
+				launcher.sms_fd, "/run", IN_CREATE | IN_MOVED_TO);
+		if ((launcher.sms_wd >= 0 || launcher.sms_run_wd >= 0) &&
+		    !fplinux_ui_watch_fd(launcher.ui, launcher.sms_fd, POLLIN,
+					 sms_changed, &launcher))
+			perror("fplinux-launcher: watch SMS inbox");
+		if (access(FPLINUX_SMS_SERVICE_PATH, F_OK) == 0)
+			check_sms_inbox(&launcher, true);
+	}
 	scan_applications(&launcher);
 	create_view(&launcher);
 	result = fplinux_ui_run(launcher.ui);
 done:
+	if (launcher.sms_fd >= 0) {
+		fplinux_ui_unwatch_fd(launcher.ui, launcher.sms_fd);
+		close(launcher.sms_fd);
+	}
 	if (launcher.inotify_fd >= 0)
 		close(launcher.inotify_fd);
 	fplinux_ui_close(launcher.ui);

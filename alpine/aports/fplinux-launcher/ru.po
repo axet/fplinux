@@ -98,6 +98,12 @@ msgstr "Батарея почти разряжена"
 msgid "Connect the charger now."
 msgstr "Подключите зарядное устройство сейчас."
 
+msgid "New message"
+msgstr "Новое сообщение"
+
+msgid "Open Messages to read it."
+msgstr "Откройте «Сообщения», чтобы прочитать."
+
 msgid "Action failed"
 msgstr "Не выполнено"
 

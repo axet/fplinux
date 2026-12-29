@@ -53,6 +53,11 @@ static const struct {
 		N_("Battery almost empty"),
 		N_("Connect the charger now."),
 	},
+	[FPLINUX_LAUNCHER_NOTICE_NEW_MESSAGE] = {
+		"new-message",
+		N_("New message"),
+		N_("Open Messages to read it."),
+	},
 	[FPLINUX_LAUNCHER_NOTICE_FAILED] = {
 		NULL,
 		N_("Action failed"),

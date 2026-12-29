@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+#define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "fplinux-cli.h"
 #include "fplinux-contacts.h"
@@ -9,10 +10,13 @@
 
 #include <errno.h>
 #include <libintl.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
+#include <unistd.h>
 
 #define APP_ID "org.fplinux.messages"
 #define _(text) gettext(text)
@@ -43,6 +47,10 @@ struct messages_app {
 	size_t current_thread;
 	bool contacts_loaded;
 	bool activation_seen;
+	int inbox_fd;
+	int inbox_wd;
+	int run_wd;
+	bool inbox_watched;
 };
 
 static void screen_add_cmd(struct messages_app *app,
@@ -327,6 +335,82 @@ static void populate_thread_list(struct messages_app *app)
 	}
 }
 
+static void reload_from_storage(struct messages_app *app)
+{
+	char thread_address[FPLINUX_SMS_ADDRESS_BYTES] = "";
+	bool in_thread = app->thread_list &&
+			 app->current_thread < app->thread_count;
+
+	if (in_thread)
+		snprintf(thread_address, sizeof(thread_address), "%s",
+			 app->threads[app->current_thread].address);
+	sync_messages(app);
+	load_messages(app);
+	if (in_thread) {
+		size_t index = find_thread(app, thread_address);
+
+		if (index < app->thread_count)
+			app->current_thread = index;
+		else
+			app->current_thread = 0;
+		if (app->thread_list)
+			populate_thread_list(app);
+	}
+	if (app->list)
+		populate_list(app);
+}
+
+static void watch_inbox_directory(struct messages_app *app)
+{
+	if (app->inbox_fd < 0 || app->inbox_wd >= 0)
+		return;
+	app->inbox_wd = inotify_add_watch(
+		app->inbox_fd, "/run/fplinux-sms",
+		IN_CREATE | IN_CLOSE_WRITE | IN_MOVED_TO);
+	if (app->inbox_wd >= 0 && app->run_wd >= 0) {
+		inotify_rm_watch(app->inbox_fd, app->run_wd);
+		app->run_wd = -1;
+	}
+}
+
+static void inbox_changed(struct fplinux_ui *ui, int fd, short events,
+			  void *context)
+{
+	struct messages_app *app = context;
+	char buffer[4096];
+	bool reload = false;
+
+	(void)ui;
+	if (!(events & POLLIN))
+		return;
+	if (app->inbox_fd != fd)
+		return;
+	for (;;) {
+		ssize_t count = read(fd, buffer, sizeof(buffer));
+
+		if (count < 0 && errno == EINTR)
+			continue;
+		if (count <= 0)
+			break;
+		for (char *p = buffer; p < buffer + count;) {
+			struct inotify_event *event = (struct inotify_event *)p;
+
+			if (event->wd == app->inbox_wd) {
+				if (!event->len || !event->name[0] ||
+				    !strcmp(event->name, "inbox"))
+					reload = true;
+			} else if (event->wd == app->run_wd && event->len &&
+				   !strcmp(event->name, "fplinux-sms")) {
+				watch_inbox_directory(app);
+				reload = true;
+			}
+			p += sizeof(*event) + event->len;
+		}
+	}
+	if (reload)
+		reload_from_storage(app);
+}
+
 static void update_read_emphasis(struct messages_app *app)
 {
 	if (app->list && app->thread_count &&
@@ -509,6 +593,7 @@ static void app_event(struct fplinux_ui *ui,
 {
 	struct messages_app *app = context;
 
+	(void)ui;
 	if (event->type == FPLINUX_UI_EVENT_ACTIVATION &&
 	    event->activation == FPLINUX_UI_ACTIVATION_OPEN) {
 		/* Cold start already rendered the list once; avoid a second
@@ -517,10 +602,7 @@ static void app_event(struct fplinux_ui *ui,
 			app->activation_seen = true;
 			return;
 		}
-		if (fplinux_ui_current(ui) == app->list) {
-			load_messages(app);
-			populate_list(app);
-		}
+		reload_from_storage(app);
 	}
 }
 
@@ -530,7 +612,11 @@ int main(int argc, char **argv)
 		.program = "fplinux-messages",
 		.description = "Read incoming SMS messages",
 	};
-	struct messages_app app = { 0 };
+	struct messages_app app = {
+		.inbox_fd = -1,
+		.inbox_wd = -1,
+		.run_wd = -1,
+	};
 	int result;
 
 	result = fplinux_cli_parse(&cli, argc, argv);
@@ -543,13 +629,33 @@ int main(int argc, char **argv)
 		perror("fplinux-messages: open UI");
 		return 1;
 	}
+	app.inbox_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+	if (app.inbox_fd >= 0) {
+		watch_inbox_directory(&app);
+		if (app.inbox_wd < 0 && app.run_wd < 0 &&
+		    (app.run_wd = inotify_add_watch(
+			     app.inbox_fd, "/run", IN_CREATE | IN_MOVED_TO)) < 0)
+			perror("fplinux-messages: watch /run");
+		if ((app.inbox_wd >= 0 || app.run_wd >= 0) &&
+		    fplinux_ui_watch_fd(app.ui, app.inbox_fd, POLLIN,
+					inbox_changed, &app))
+			app.inbox_watched = true;
+	}
 	show_list(&app);
 	if (!app.list) {
 		perror("fplinux-messages: list");
+		if (app.inbox_watched)
+			fplinux_ui_unwatch_fd(app.ui, app.inbox_fd);
+		if (app.inbox_fd >= 0)
+			close(app.inbox_fd);
 		fplinux_ui_close(app.ui);
 		return 1;
 	}
 	result = fplinux_ui_run(app.ui);
+	if (app.inbox_watched)
+		fplinux_ui_unwatch_fd(app.ui, app.inbox_fd);
+	if (app.inbox_fd >= 0)
+		close(app.inbox_fd);
 	fplinux_ui_close(app.ui);
 	clear_threads(&app);
 	fplinux_sms_record_list_free(&app.records);
