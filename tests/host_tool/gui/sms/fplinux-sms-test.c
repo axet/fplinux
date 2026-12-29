@@ -2,6 +2,7 @@
 #include "fplinux-sms.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -109,6 +110,111 @@ int main(void)
 		"+CMGL: 91,0,,29\r\n%s\r\nOK\r\n", part1);
 	assert(fplinux_sms_parse_cmgl(response, used, &inbox));
 	assert(inbox.count == 1 && !strcmp(inbox.messages[0].text, "Hello "));
+
+	/* SMS-SUBMIT encoder: matches the hardware-verified Tele2 PDU. */
+	{
+		char submit[512];
+		char normalized[64];
+		size_t cmgs_length = 0;
+		size_t hex_length;
+		struct fplinux_sms_message sent;
+
+		assert(fplinux_sms_normalize_address(" +7 (901) 330-40-68 ",
+						     normalized,
+						     sizeof(normalized)));
+		assert(!strcmp(normalized, "+79013304068"));
+		hex_length = fplinux_sms_encode_submit_pdu(
+			"+79013304068", "FPLinux live test", submit,
+			sizeof(submit), &cmgs_length);
+		assert(hex_length);
+		assert(cmgs_length == 29);
+		assert(!strcmp(submit,
+			       "0011000B919710334060F80000AA11"
+			       "462833EDAEE341ECB4BD0CA297E774"));
+		assert(hex_length == strlen(submit));
+		assert(fplinux_sms_decode_pdu(submit, 0, 3, &sent));
+		assert(!strcmp(sent.address, "+79013304068"));
+		assert(!strcmp(sent.text, "FPLinux live test"));
+		assert(!sent.timestamp[0]);
+
+		/* UCS-2 fallback (Cyrillic) round-trips through the decoder. */
+		hex_length = fplinux_sms_encode_submit_pdu(
+			"79013304068", "Привет, мир", submit,
+			sizeof(submit), &cmgs_length);
+		assert(hex_length);
+		assert(fplinux_sms_decode_pdu(submit, 0, 3, &sent));
+		assert(!strcmp(sent.address, "79013304068"));
+		assert(!strcmp(sent.text, "Привет, мир"));
+		assert(!sent.timestamp[0]);
+
+		/* GSM-7 extension characters and a UCS-2 surrogate pair. */
+		hex_length = fplinux_sms_encode_submit_pdu(
+			"+123", "a{b}~^[]|\\\xe2\x82\xac", submit,
+			sizeof(submit), &cmgs_length);
+		assert(hex_length);
+		assert(fplinux_sms_decode_pdu(submit, 0, 3, &sent));
+		assert(!strcmp(sent.text, "a{b}~^[]|\\\xe2\x82\xac"));
+		hex_length = fplinux_sms_encode_submit_pdu(
+			"+123", "hi \xf0\x9f\x98\x80", submit,
+			sizeof(submit), &cmgs_length);
+		assert(hex_length);
+		assert(fplinux_sms_decode_pdu(submit, 0, 3, &sent));
+		assert(!strcmp(sent.text, "hi \xf0\x9f\x98\x80"));
+
+		/* Limits and invalid input. */
+		{
+			char max160[161];
+			char too_long[162];
+
+			memset(max160, 'a', 160);
+			max160[160] = '\0';
+			assert(fplinux_sms_encode_submit_pdu(
+				"+1", max160, submit, sizeof(submit),
+				&cmgs_length));
+			memset(too_long, 'a', 161);
+			too_long[161] = '\0';
+			errno = 0;
+			assert(!fplinux_sms_encode_submit_pdu(
+				"+1", too_long, submit, sizeof(submit),
+				&cmgs_length));
+			assert(errno == EOVERFLOW);
+		}
+		{
+			char ucs2_max[141];
+			char ucs2_71[143];
+
+			for (size_t i = 0; i < 70; i++) {
+				ucs2_max[i * 2] = (char)0xd0;
+				ucs2_max[i * 2 + 1] = (char)0xb6;
+			}
+			ucs2_max[140] = '\0';
+			assert(fplinux_sms_encode_submit_pdu(
+				"+1", ucs2_max, submit, sizeof(submit),
+				&cmgs_length));
+			for (size_t i = 0; i < 71; i++) {
+				ucs2_71[i * 2] = (char)0xd0;
+				ucs2_71[i * 2 + 1] = (char)0xb6;
+			}
+			ucs2_71[142] = '\0';
+			errno = 0;
+			assert(!fplinux_sms_encode_submit_pdu(
+				"+1", ucs2_71, submit, sizeof(submit),
+				&cmgs_length));
+			assert(errno == EOVERFLOW);
+		}
+		errno = 0;
+		assert(!fplinux_sms_encode_submit_pdu(
+			"abc", "x", submit, sizeof(submit), &cmgs_length));
+		assert(errno == EINVAL);
+		errno = 0;
+		assert(!fplinux_sms_encode_submit_pdu(
+			"+1", "", submit, sizeof(submit), &cmgs_length));
+		assert(errno == EINVAL);
+		errno = 0;
+		assert(!fplinux_sms_encode_submit_pdu(
+			"+1", "hello", submit, 4, &cmgs_length));
+		assert(errno == EOVERFLOW);
+	}
 	puts("PASS: SMS PDU decoding and inbox round-trip");
 	return 0;
 }

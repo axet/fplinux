@@ -42,3 +42,51 @@ msgstr "Нет сообщений"
 
 msgid "Refresh"
 msgstr "Обновить"
+
+msgid "Reply"
+msgstr "Ответить"
+
+msgid "Delete"
+msgstr "Удалить"
+
+msgid "Send"
+msgstr "Отправить"
+
+msgid "Cancel"
+msgstr "Отмена"
+
+msgid "Sending"
+msgstr "Отправка"
+
+msgid "Sending message"
+msgstr "Отправка сообщения"
+
+msgid "Failed"
+msgstr "Ошибка"
+
+msgid "Delete message"
+msgstr "Удалить сообщение"
+
+msgid "Delete this message?"
+msgstr "Удалить это сообщение?"
+
+msgid "Not sent"
+msgstr "Не отправлено"
+
+msgid "Enter a message."
+msgstr "Введите сообщение."
+
+msgid "Enter a phone number."
+msgstr "Введите номер телефона."
+
+msgid "Message too long."
+msgstr "Сообщение слишком длинное."
+
+msgid "Could not save message."
+msgstr "Не удалось сохранить сообщение."
+
+msgid "Could not send message."
+msgstr "Не удалось отправить сообщение."
+
+msgid "Could not reach the modem."
+msgstr "Модем недоступен."

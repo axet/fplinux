@@ -5,6 +5,8 @@ global:
 	fplinux_sms_decode_pdu;
 	fplinux_sms_inbox_encode;
 	fplinux_sms_inbox_parse;
+	fplinux_sms_normalize_address;
+	fplinux_sms_encode_submit_pdu;
 	fplinux_sms_dir;
 	fplinux_sms_ensure_dir;
 	fplinux_sms_record_list_init;

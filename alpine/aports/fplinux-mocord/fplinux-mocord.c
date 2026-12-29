@@ -3703,7 +3703,7 @@ static void cli_send(int i, const void *p, size_t len)
  * thread) and only ever publishes values parsed from the AT task's own answers
  * on the ATC link. Nothing is invented: invalid/absent answers publish -1 and
  * an empty operator name (the driver's unknown defaults). */
-enum { PC_NONE, PC_CSQ, PC_CREG, PC_COPS, PC_CPIN, PC_CFUN, PC_CMGL, PC_CIMI };
+enum { PC_NONE, PC_CSQ, PC_CREG, PC_COPS, PC_CPIN, PC_CFUN, PC_CMGL, PC_CIMI, PC_CPMS };
 static volatile int prod_active, prod_cmd, prod_done, prod_ok;
 static volatile int prod_sms_dirty = 1;
 /* Set once the CP answers +CPIN: READY; shared with the search gate. */
@@ -3715,6 +3715,8 @@ static volatile unsigned prod_creg_stat;
 static volatile int prod_creg_valid;
 static volatile char prod_cops_name[64];
 static volatile int prod_cops_valid, prod_cops_mode, prod_cops_act = -1;
+static volatile unsigned prod_cpms_used;
+static volatile int prod_cpms_valid;
 static char prod_plmn[8];
 static int prod_plmn_len;
 static int prod_sysfs_warned;
@@ -3787,6 +3789,29 @@ static void prod_parse_line(const char *line)
 			memcpy(prod_plmn, p, 5);
 			prod_plmn[5] = 0;
 			prod_plmn_len = 5;
+		}
+	} else if (prod_cmd == PC_CPMS && !strncmp(line, "+CPMS:", 6)) {
+		const char *p = line + 6;
+		unsigned used, total;
+
+		while (*p == ' ' || *p == '\t')
+			p++;
+		/* Some CPs quote the memory name before the counts. */
+		if (*p == '"') {
+			p++;
+			while (*p && *p != '"')
+				p++;
+			if (*p == '"')
+				p++;
+			while (*p == ' ' || *p == '\t')
+				p++;
+			if (*p == ',')
+				p++;
+		}
+		if (sscanf(p, " %u , %u", &used, &total) == 2 &&
+		    total <= 10000 && used <= total) {
+			prod_cpms_used = used;
+			prod_cpms_valid = 1;
 		}
 	} else if (prod_cmd == PC_COPS && !strncmp(line, "+COPS:", 6)) {
 		unsigned mode, fmt;
@@ -8823,6 +8848,7 @@ static int prod_send(int cmd, const char *text)
 	prod_cops_valid = 0;
 	prod_cops_mode = -1;
 	prod_cops_act = -1;
+	prod_cpms_valid = 0;
 	((char *)prod_cops_name)[0] = 0;
 	prod_active = 1;
 	virq_off = 1;
@@ -9010,20 +9036,43 @@ static void producer_entry(uint32_t arg)
 		{
 			static unsigned sms_polled;
 			static uint64_t sms_last;
+			static unsigned sms_used;
+			static int sms_used_valid;
 			uint64_t now = rtp_now();
-			/* The CP's +CNMI readback disables +CMTI, so poll
-			 * CMGL frequently enough for prompt app reload and
-			 * notifications.  The producer loop sleeps 5 s
-			 * between samples anyway. */
-			int due = !sms_polled || prod_sms_dirty ||
-				  now - sms_last >= 5000000u;
+			int cpms_ok = 0;
+			int cpms_valid = 0;
+			unsigned cpms_used = 0;
+			int due;
 
+			if (reg && cpin_ok && cfun_ok) {
+				cpms_ok = prod_send(PC_CPMS, "AT+CPMS?");
+				if (cpms_ok && prod_cpms_valid) {
+					cpms_valid = 1;
+					cpms_used = prod_cpms_used;
+				}
+			}
+			/* Listing AT+CMGL=4 makes the CP allocate a READ_CNF
+			 * event for P_APP for every ME entry; P_APP never drains
+			 * that queue, so listing the unchanged 94-message store
+			 * every 5 s exhausted the CP's heap in ~11 minutes and
+			 * raised mnsms_event.c:579 no-memory.  +CNMI readback
+			 * disables +CMTI, so poll the cheap CPMS count instead and
+			 * list only when it changes (or on +CMTI/+CMT and as a
+			 * 60 s fallback if CPMS? is unavailable). */
+			due = !sms_polled || prod_sms_dirty ||
+			      (cpms_valid ?
+				       (!sms_used_valid || cpms_used != sms_used) :
+				       now - sms_last >= 60000000u);
 			if (reg && cpin_ok && cfun_ok && due) {
 				sms_last = now;
 				if (prod_send(PC_CMGL, "AT+CMGL=4")) {
 					prod_publish_sms(prod_buf, prod_blen);
 					sms_polled = 1;
 					prod_sms_dirty = 0;
+					if (cpms_valid) {
+						sms_used = cpms_used;
+						sms_used_valid = 1;
+					}
 				} else {
 					sms_last = 0;
 				}
@@ -9693,7 +9742,7 @@ static long serve_ms(void)
  * Up to NCLI clients. Each line a client sends goes to stock's AT task; one
  * AT command is in flight at a time (stock has one AT channel here), the
  * answer goes back to the client that sent it, and other clients' lines wait
- * until its final result code (or 60 s); after an SMS prompt the same
+ * until its final result code (or 90 s); after an SMS prompt the same
  * client's next line is the text (mocord_at.h). Unsolicited lines go to every
  * client. A stock thread polls the sockets: Linux calls must not block inside
  * a stock thread.
@@ -9752,7 +9801,7 @@ static void serve_entry(uint32_t arg)
 		virq_off = 0;
 		deliver_pending();
 		if (esc)
-			at_cancel_text("no text within 60 s");
+			at_cancel_text("no text within 90 s");
 		for (int i = 0; i < NCLI; i++) {
 			char c;
 			int dead = 0;

@@ -1890,12 +1890,54 @@ bool fplinux_sms_record_delete(const char *dir,
 	return unlink(path) == 0 || errno == ENOENT;
 }
 
+/* SCTS when present, otherwise the creation-time prefix of a generated id
+ * ("YYYYMMDDTHHMMSS-...").  This keeps an outbound SMS-SUBMIT (which carries
+ * no SCTS) ordered by when it was written. */
+static void record_time_key(const struct fplinux_sms_record *record,
+			    char key[16])
+{
+	const char *timestamp = record->timestamp;
+
+	if (strlen(timestamp) >= 19 && timestamp[4] == '-' &&
+	    timestamp[7] == '-' && timestamp[10] == ' ' &&
+	    timestamp[13] == ':' && timestamp[16] == ':') {
+		snprintf(key, 16, "%.4s%.2s%.2sT%.2s%.2s%.2s", timestamp,
+			 timestamp + 5, timestamp + 8, timestamp + 11,
+			 timestamp + 14, timestamp + 17);
+		return;
+	}
+	if (strlen(record->id) >= 16 && record->id[8] == 'T' &&
+	    record->id[15] == '-') {
+		bool valid = true;
+
+		for (size_t i = 0; i < 15; i++) {
+			if (i == 8)
+				continue;
+			if (record->id[i] < '0' || record->id[i] > '9') {
+				valid = false;
+				break;
+			}
+		}
+		if (valid) {
+			memcpy(key, record->id, 15);
+			key[15] = '\0';
+			return;
+		}
+	}
+	key[0] = '\0';
+}
+
 static int compare_records(const void *left, const void *right)
 {
 	const struct fplinux_sms_record *a = left;
 	const struct fplinux_sms_record *b = right;
-	int result = strcmp(a->timestamp, b->timestamp);
+	char left_key[16];
+	char right_key[16];
+	int result;
 
+	record_time_key(a, left_key);
+	record_time_key(b, right_key);
+	result = strcmp(left_key, right_key);
 	if (result != 0)
 		return result;
 	return strcmp(a->id, b->id);
@@ -2093,11 +2135,16 @@ bool fplinux_sms_load_merged(const char *dir, const char *service_path,
 			if (stored->deleted)
 				continue;
 			/* Prefer the complete service text but keep the stored
-			 * id and local read/deleted state. */
+			 * id and local read/deleted state.  A local outbound
+			 * terminal state (sent/failed) wins over a lagging CP
+			 * slot status. */
 			snprintf(record.id, sizeof(record.id), "%s",
 				 stored->id);
 			record.read = stored->read;
 			record.deleted = false;
+			if (stored->direction == FPLINUX_SMS_OUTBOUND &&
+			    stored->state != FPLINUX_SMS_PENDING)
+				record.state = stored->state;
 		} else {
 			record_make_id_unique(&record, &store, list);
 		}
@@ -2158,6 +2205,7 @@ int fplinux_sms_store_sync(const char *dir, const char *service_path)
 		struct fplinux_sms_record record;
 		ssize_t matched = match_used_record(&store, used, source);
 		bool text_changed = false;
+		bool advance = false;
 
 		if (matched >= 0) {
 			struct fplinux_sms_record *stored =
@@ -2165,16 +2213,24 @@ int fplinux_sms_store_sync(const char *dir, const char *service_path)
 
 			if (stored->deleted)
 				continue;
+			advance = stored->direction == FPLINUX_SMS_OUTBOUND &&
+				  source->direction == FPLINUX_SMS_OUTBOUND &&
+				  source->state == FPLINUX_SMS_SENT &&
+				  stored->state != FPLINUX_SMS_SENT;
 			text_changed = strcmp(stored->text, source->text) != 0;
-			if (!text_changed)
+			if (!text_changed && !advance)
 				continue;
-			/* Complete a multipart message in place, preserving the
-			 * stored id and local read state. */
+			/* Complete a multipart message or advance a sent
+			 * status in place, preserving the stored id and local
+			 * read state. */
 			record = *source;
 			snprintf(record.id, sizeof(record.id), "%s",
 				 stored->id);
 			record.read = stored->read;
 			record.deleted = stored->deleted;
+			if (stored->direction == FPLINUX_SMS_OUTBOUND &&
+			    stored->state != FPLINUX_SMS_PENDING && !advance)
+				record.state = stored->state;
 			if (!fplinux_sms_record_save(dir, &record))
 				goto done;
 			*stored = record;
@@ -2197,4 +2253,347 @@ done:
 	fplinux_sms_record_list_free(&added);
 	errno = saved_errno;
 	return result;
+}
+
+/* SMS-SUBMIT encoding for PDU-mode AT+CMGS. */
+
+struct gsm7_char {
+	uint8_t codes[2];
+	size_t count;
+	size_t consumed;
+};
+
+static bool gsm7_encode_char(const char *text, struct gsm7_char *encoded)
+{
+	static const struct {
+		const char *text;
+		unsigned int code;
+	} extensions[] = {
+		{ "\f", 0x0a },		     { "^", 0x14 },
+		{ "{", 0x28 },		     { "}", 0x29 },
+		{ "\\", 0x2f },		     { "[", 0x3c },
+		{ "~", 0x3d },		     { "]", 0x3e },
+		{ "|", 0x40 },		     { "\xe2\x82\xac", 0x65 },
+	};
+
+	for (size_t i = 0; i < sizeof(extensions) / sizeof(extensions[0]);
+	     i++) {
+		size_t length = strlen(extensions[i].text);
+
+		if (!strncmp(text, extensions[i].text, length)) {
+			encoded->codes[0] = 0x1b;
+			encoded->codes[1] = (uint8_t)extensions[i].code;
+			encoded->count = 2;
+			encoded->consumed = length;
+			return true;
+		}
+	}
+	for (unsigned int code = 0; code < 128; code++) {
+		const char *string;
+		size_t length;
+
+		if (code == 0x1b)
+			continue;
+		string = gsm7_default[code];
+		length = strlen(string);
+		if (!strncmp(text, string, length)) {
+			encoded->codes[0] = (uint8_t)code;
+			encoded->count = 1;
+			encoded->consumed = length;
+			return true;
+		}
+	}
+	return false;
+}
+
+static void gsm7_measure(const char *text, bool *supported, size_t *septets)
+{
+	const char *cursor = text;
+	size_t count = 0;
+
+	*supported = true;
+	while (*cursor) {
+		struct gsm7_char encoded;
+
+		if (!gsm7_encode_char(cursor, &encoded)) {
+			*supported = false;
+			break;
+		}
+		count += encoded.count;
+		cursor += encoded.consumed;
+	}
+	*septets = count;
+}
+
+static bool gsm7_pack(const char *text, size_t septets, uint8_t *out,
+		      size_t capacity, size_t *length)
+{
+	size_t bytes = (septets * 7 + 7) / 8;
+	unsigned int bit = 0;
+	const char *cursor = text;
+
+	if (bytes > capacity)
+		return false;
+	memset(out, 0, capacity);
+	while (*cursor) {
+		struct gsm7_char encoded;
+
+		if (!gsm7_encode_char(cursor, &encoded))
+			return false;
+		for (size_t part = 0; part < encoded.count; part++) {
+			unsigned int code = encoded.codes[part];
+			size_t index = bit / 8;
+			unsigned int shift = bit % 8;
+
+			if (index >= bytes)
+				return false;
+			out[index] |= (uint8_t)((code << shift) & 0xff);
+			if (index + 1 < bytes)
+				out[index + 1] |=
+					(uint8_t)(code >> (8 - shift));
+			bit += 7;
+		}
+		cursor += encoded.consumed;
+	}
+	*length = bytes;
+	return true;
+}
+
+static bool utf8_decode_next(const char **cursor, unsigned int *codepoint)
+{
+	const unsigned char *p = (const unsigned char *)*cursor;
+	unsigned int value;
+	size_t length;
+
+	if (p[0] < 0x80) {
+		value = p[0];
+		length = 1;
+	} else if ((p[0] & 0xe0) == 0xc0) {
+		value = (unsigned int)(p[0] & 0x1f);
+		length = 2;
+	} else if ((p[0] & 0xf0) == 0xe0) {
+		value = (unsigned int)(p[0] & 0x0f);
+		length = 3;
+	} else if ((p[0] & 0xf8) == 0xf0) {
+		value = (unsigned int)(p[0] & 0x07);
+		length = 4;
+	} else {
+		return false;
+	}
+	for (size_t i = 1; i < length; i++) {
+		if ((p[i] & 0xc0) != 0x80)
+			return false;
+		value = (value << 6) | (p[i] & 0x3f);
+	}
+	if ((length == 2 && value < 0x80) ||
+	    (length == 3 && value < 0x800) ||
+	    (length == 4 && value < 0x10000))
+		return false;
+	if (value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff))
+		return false;
+	*cursor += length;
+	*codepoint = value;
+	return true;
+}
+
+static bool ucs2_encode(const char *text, uint8_t *out, size_t capacity,
+			size_t *length)
+{
+	const char *cursor = text;
+	size_t used = 0;
+
+	while (*cursor) {
+		unsigned int code;
+		unsigned int units[2];
+		size_t count;
+
+		if (!utf8_decode_next(&cursor, &code)) {
+			errno = EINVAL;
+			return false;
+		}
+		if (code <= 0xffff) {
+			units[0] = code;
+			count = 1;
+		} else {
+			unsigned int value = code - 0x10000;
+
+			units[0] = 0xd800 + (value >> 10);
+			units[1] = 0xdc00 + (value & 0x3ff);
+			count = 2;
+		}
+		if (used + count * 2 > capacity) {
+			errno = EOVERFLOW;
+			return false;
+		}
+		for (size_t i = 0; i < count; i++) {
+			out[used++] = (uint8_t)(units[i] >> 8);
+			out[used++] = (uint8_t)(units[i] & 0xff);
+		}
+	}
+	*length = used;
+	return true;
+}
+
+bool fplinux_sms_normalize_address(const char *address, char *out,
+				   size_t out_size)
+{
+	const char *cursor;
+	size_t used = 0;
+	size_t digits = 0;
+	bool plus = false;
+
+	if (!address || !out || out_size < 2) {
+		errno = EINVAL;
+		return false;
+	}
+	cursor = address;
+	while (*cursor == ' ' || *cursor == '\t')
+		cursor++;
+	if (*cursor == '+') {
+		plus = true;
+		cursor++;
+	}
+	if (plus) {
+		out[used++] = '+';
+	}
+	for (; *cursor; cursor++) {
+		unsigned char c = (unsigned char)*cursor;
+
+		if (c == ' ' || c == '\t' || c == '-' || c == '(' ||
+		    c == ')' || c == '.' || c == 'p' || c == 'P' ||
+		    c == 'w' || c == 'W')
+			continue;
+		if ((c >= '0' && c <= '9') || c == '*' || c == '#') {
+			if (digits >= 20) {
+				errno = EOVERFLOW;
+				return false;
+			}
+			if (used + 1 >= out_size) {
+				errno = ENAMETOOLONG;
+				return false;
+			}
+			out[used++] = (char)c;
+			digits++;
+			continue;
+		}
+		errno = EINVAL;
+		return false;
+	}
+	if (!digits) {
+		errno = EINVAL;
+		return false;
+	}
+	out[used] = '\0';
+	return true;
+}
+
+static unsigned int sms_address_nibble(char c)
+{
+	if (c >= '0' && c <= '9')
+		return (unsigned int)(c - '0');
+	if (c == '*')
+		return 0x0a;
+	if (c == '#')
+		return 0x0b;
+	return 0x0f;
+}
+
+static bool encode_submit_address(const char *address, uint8_t *out,
+				  size_t capacity, size_t *length)
+{
+	bool plus = address[0] == '+';
+	const char *digits = plus ? address + 1 : address;
+	size_t count = strlen(digits);
+	size_t bytes = (count + 1) / 2;
+
+	if (!count || count > 20 || 2 + bytes > capacity) {
+		errno = EINVAL;
+		return false;
+	}
+	out[0] = (uint8_t)count;
+	out[1] = plus ? 0x91 : 0x81;
+	for (size_t i = 0; i < bytes; i++) {
+		unsigned int low = sms_address_nibble(digits[i * 2]);
+		unsigned int high = i * 2 + 1 < count ?
+					    sms_address_nibble(digits[i * 2 + 1]) :
+					    0x0f;
+
+		out[2 + i] = (uint8_t)(low | (high << 4));
+	}
+	*length = 2 + bytes;
+	return true;
+}
+
+size_t fplinux_sms_encode_submit_pdu(const char *address, const char *text,
+				     char *out, size_t out_size,
+				     size_t *cmgs_length)
+{
+	static const char hex[] = "0123456789ABCDEF";
+	char normalized[FPLINUX_SMS_ADDRESS_BYTES];
+	uint8_t pdu[256];
+	uint8_t user_data[160];
+	size_t user_length = 0;
+	size_t septets = 0;
+	size_t position = 0;
+	size_t address_length = 0;
+	bool gsm7 = false;
+	unsigned int udl;
+	uint8_t dcs;
+
+	if (!address || !text || !out || !out_size || !text[0]) {
+		errno = EINVAL;
+		return 0;
+	}
+	if (!fplinux_sms_normalize_address(address, normalized,
+					   sizeof(normalized)))
+		return 0;
+	gsm7_measure(text, &gsm7, &septets);
+	if (gsm7) {
+		if (septets > 160) {
+			errno = EOVERFLOW;
+			return 0;
+		}
+		if (!gsm7_pack(text, septets, user_data, sizeof(user_data),
+			       &user_length)) {
+			errno = EOVERFLOW;
+			return 0;
+		}
+		dcs = 0x00;
+		udl = (unsigned int)septets;
+	} else {
+		if (!ucs2_encode(text, user_data, 140, &user_length))
+			return 0;
+		dcs = 0x08;
+		udl = (unsigned int)user_length;
+	}
+	pdu[position++] = 0x00; /* empty SMSC: CP uses its default */
+	pdu[position++] = 0x11; /* SMS-SUBMIT, relative validity */
+	pdu[position++] = 0x00; /* TP-MR */
+	if (!encode_submit_address(normalized, pdu + position,
+				   sizeof(pdu) - position,
+				   &address_length))
+		return 0;
+	position += address_length;
+	pdu[position++] = 0x00; /* TP-PID */
+	pdu[position++] = dcs;
+	pdu[position++] = 0xaa; /* TP-VP */
+	pdu[position++] = (uint8_t)udl;
+	if (position + user_length > sizeof(pdu)) {
+		errno = EOVERFLOW;
+		return 0;
+	}
+	memcpy(pdu + position, user_data, user_length);
+	position += user_length;
+	if (position * 2 + 1 > out_size) {
+		errno = EOVERFLOW;
+		return 0;
+	}
+	for (size_t i = 0; i < position; i++) {
+		out[i * 2] = hex[pdu[i] >> 4];
+		out[i * 2 + 1] = hex[pdu[i] & 0x0f];
+	}
+	out[position * 2] = '\0';
+	if (cmgs_length)
+		*cmgs_length = position - 1;
+	return position * 2;
 }

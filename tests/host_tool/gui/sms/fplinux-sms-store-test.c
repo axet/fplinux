@@ -322,6 +322,9 @@ static void test_service_and_sync(const char *root)
 	char deleted_id[FPLINUX_SMS_ID_BYTES];
 	int imported;
 
+	fplinux_sms_record_list_init(&service);
+	fplinux_sms_record_list_init(&store);
+	fplinux_sms_record_list_init(&merged);
 	snprintf(inbox_path, sizeof(inbox_path), "%s/inbox", root);
 	snprintf(bad_inbox, sizeof(bad_inbox), "%s/bad-inbox", root);
 	snprintf(store_dir, sizeof(store_dir), "%s/store", root);
@@ -501,6 +504,58 @@ static void test_service_and_sync(const char *root)
 	assert(!fplinux_sms_load_merged(store_dir, bad_inbox, &merged));
 }
 
+static void test_outbound_state(const char *root)
+{
+	char dir[512];
+	char inbox_path[600];
+	char buffer[4096];
+	char record_id[FPLINUX_SMS_ID_BYTES];
+	struct fplinux_sms_record record;
+	struct fplinux_sms_record_list store;
+	struct fplinux_sms_record_list merged;
+	struct fplinux_sms_message message;
+
+	fplinux_sms_record_list_init(&store);
+	fplinux_sms_record_list_init(&merged);
+	snprintf(dir, sizeof(dir), "%s/outbound", root);
+	snprintf(inbox_path, sizeof(inbox_path), "%s/outbound-inbox", root);
+	record = sample_record(NULL, "", "reply text");
+	snprintf(record.address, sizeof(record.address), "%s", "+999");
+	record.direction = FPLINUX_SMS_OUTBOUND;
+	record.state = FPLINUX_SMS_PENDING;
+	record.read = true;
+	record.cp_status = -1;
+	record.cp_index = 0;
+	assert(fplinux_sms_record_save(dir, &record));
+	snprintf(record_id, sizeof(record_id), "%s", record.id);
+
+	/* The CP lists the sent SMS-SUBMIT with status 3 (sent). */
+	message = sample_message(9, 3, "+999", "", "reply text");
+	(void)encode_messages(&message, 1, buffer, sizeof(buffer));
+	write_text_file(inbox_path, buffer);
+	assert(fplinux_sms_store_sync(dir, inbox_path) == 0);
+	assert(fplinux_sms_store_load(dir, &store));
+	assert(store.count == 1);
+	assert(!strcmp(store.items[0].id, record_id));
+	assert(store.items[0].state == FPLINUX_SMS_SENT);
+	assert(store.items[0].read);
+	fplinux_sms_record_list_free(&store);
+
+	/* A lagging CP status 2 must not downgrade the local sent state. */
+	message = sample_message(9, 2, "+999", "", "reply text");
+	(void)encode_messages(&message, 1, buffer, sizeof(buffer));
+	write_text_file(inbox_path, buffer);
+	assert(fplinux_sms_store_sync(dir, inbox_path) == 0);
+	assert(fplinux_sms_store_load(dir, &store));
+	assert(store.count == 1);
+	assert(store.items[0].state == FPLINUX_SMS_SENT);
+	fplinux_sms_record_list_free(&store);
+	assert(fplinux_sms_load_merged(dir, inbox_path, &merged));
+	assert(merged.count == 1);
+	assert(merged.items[0].state == FPLINUX_SMS_SENT);
+	fplinux_sms_record_list_free(&merged);
+}
+
 int main(int argc, char **argv)
 {
 	char root[] = "/tmp/fplinux-sms-store-test-XXXXXX";
@@ -515,6 +570,7 @@ int main(int argc, char **argv)
 	test_codec();
 	test_save_load(directory);
 	test_service_and_sync(directory);
+	test_outbound_state(directory);
 	puts("PASS: SMS TOML records, service inbox and shared storage sync");
 	if (argc <= 1)
 		(void)rmdir(root);

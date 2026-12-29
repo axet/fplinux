@@ -22,7 +22,9 @@
  */
 #define AT_FREE (-1) /* no command in flight */
 #define AT_ORPHAN (-2) /* the sender is gone: drop the rest of the answer */
-#define AT_GIVE_UP_MS 60000 /* no final result by then: free the channel */
+/* No final result by then: free the channel.  A confirmed AT+CMGS send took
+ * about 62 s on the INOI 244, so 60 s was too short for the SMS prompt. */
+#define AT_GIVE_UP_MS 90000
 #define AT_ESC_MS 2000 /* after an ESC: swallow its answer this long */
 
 struct at_route {

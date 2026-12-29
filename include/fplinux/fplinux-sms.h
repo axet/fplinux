@@ -54,6 +54,28 @@ bool fplinux_sms_inbox_parse(const char *data, size_t size,
 			     struct fplinux_sms_inbox *inbox);
 
 /*
+ * Normalize a destination address for SMS-SUBMIT: strip spaces, tabs, '-',
+ * '(', ')', '.', 'p', 'P', 'w' and 'W'; keep an optional leading '+' and
+ * digits, '*' and '#'. Fails with EINVAL for another character or no digits,
+ * and EOVERFLOW above 20 digits.
+ */
+bool fplinux_sms_normalize_address(const char *address, char *out,
+				   size_t out_size);
+
+/*
+ * Encode one SMS-SUBMIT PDU for PDU-mode AT+CMGS. The hex string includes
+ * the empty SMSC field byte 00 so the CP uses its default SMSC;
+ * *cmgs_length (when non-NULL) receives the argument for AT+CMGS=<length>.
+ * GSM-7 is used when every character is in the GSM-7 alphabet and fits 160
+ * septets; otherwise UCS-2 with at most 70 UTF-16 code units is used.
+ * Returns the hex string length, or 0 with errno EINVAL for an empty or
+ * invalid message/address and EOVERFLOW when the text or buffer is too long.
+ */
+size_t fplinux_sms_encode_submit_pdu(const char *address, const char *text,
+				     char *out, size_t out_size,
+				     size_t *cmgs_length);
+
+/*
  * Shared SMS storage and service inbox.
  *
  * The modem producer publishes the transient AT inbox at
